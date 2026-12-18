@@ -266,6 +266,11 @@ def test_reaction_exact_bond_changes_and_migrating_hydrogen(element, tmp_path):
     payload = check_exports(tmp_path, r, p, expected)
     assert payload["broken_bonds"] == remap(broken)
     assert payload["formed_bonds"] == remap(formed)
+    assert payload["index_base"] == 0
+    broken_rows = [(i + 1, j + 1) for i, j in remap(broken)]
+    formed_rows = [(i + 1, j + 1) for i, j in remap(formed)]
+    report = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert f"broken={broken_rows} formed={formed_rows}" in report
     assert result.metadata["selected_method"] == "llm_reaction"
 
 

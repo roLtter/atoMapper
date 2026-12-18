@@ -134,6 +134,12 @@ def _postprocess(
     reordered = product.reorder(best.mapping)
     reordered.coords = apply_transform(reordered.coords, np.asarray(best.alignment["rotation"]),
                                        np.asarray(best.alignment["translation"]))
+
+    # Human-readable reports use the same row numbers as the 3D viewer.
+    def row_pair(pair):
+        a, b = pair
+        return a + 1, b + 1
+
     report.extend([
         "", "## selection", f"- method: {method}", f"- {reason}",
         f"- status: {status}", "- verifier: accepted (bijection + element match)", f"- raw mapping: {proposal}", f"- chosen mapping: {best.mapping}",
@@ -141,9 +147,11 @@ def _postprocess(
         f"- verified candidates: {len(evaluated)}", f"- source: {provenance}",
         f"- ambiguous: {ambiguous}, search truncated: {truncated}",
         f"- raw fit: heavy RMSD {raw.alignment['rmsd_heavy']}, all RMSD {raw.rmsd:.6f} A, "
-        f"broken {raw.broken_bonds}, formed {raw.formed_bonds}",
+        f"broken {[row_pair(pair) for pair in raw.broken_bonds]}, formed {[row_pair(pair) for pair in raw.formed_bonds]}",
         f"- selected fit: heavy RMSD {best.alignment['rmsd_heavy']}, all RMSD {best.rmsd:.6f} A",
-        f"- metrics: rmsd={best.rmsd:.6f} broken={best.broken_bonds} formed={best.formed_bonds}",
+        f"- metrics: rmsd={best.rmsd:.6f} broken={[row_pair(pair) for pair in best.broken_bonds]} "
+        f"formed={[row_pair(pair) for pair in best.formed_bonds]}",
+        "- Bond changes and interpolation contacts use atom numbers starting at 1, as in the aligned XYZ and 3D view.",
         f"- bonds: reactant {reactant.bond_method}, product {product.bond_method}",
         "- Inferred connectivity omits bond order. Contact warnings apply to linear interpolation.",
         *(f"- warning: {warning}" for warning in warnings),
@@ -154,10 +162,10 @@ def _postprocess(
                    f"- maximum displacement: {best.max_displacement:.6f} A",
                    f"- minimum linear-interpolation distance: {best.min_lerp_distance} A"])
     for kind, details in best.bond_details.items():
-        report.extend(f"- {kind} {item['type']} bond {item['atoms']}: "
+        report.extend(f"- {kind} {item['type']} bond {row_pair(item['atoms'])}: "
                       f"{item['reactant_distance']:.4f} to {item['product_distance']:.4f} A"
                       for item in details)
-    report.extend(f"- {item['type']} {item['atoms']}: {item['distance']:.4f} A at t={item['t']:.3f}"
+    report.extend(f"- {item['type']} {row_pair(item['atoms'])}: {item['distance']:.4f} A at t={item['t']:.3f}"
                   for item in best.contacts)
     if all(candidate is not best for candidate in top):
         top[-1] = best

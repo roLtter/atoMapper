@@ -5,6 +5,8 @@ type Props = {
   xyz: string
   overlayXyz?: string
   onReady?: (viewer: ViewerApi | null) => void
+  selectedIndex?: number | null
+  onSelectAtom?: (index: number | null) => void
 }
 
 type AtomInfo = {
@@ -45,19 +47,38 @@ function parseAtoms(xyz: string): AtomInfo[] {
   return atoms
 }
 
-function MoleculeViewer({ title, xyz, overlayXyz, onReady }: Props) {
+function highlightAtom(viewer: ViewerApi, index: number | null) {
+  viewer.setStyle({ model: 0 }, DEFAULT_STYLE)
+  if (index !== null) {
+    viewer.setStyle({ model: 0, index }, { stick: { radius: 0.16 }, sphere: { scale: 0.35 }, color: '#5947db' })
+  }
+  viewer.render()
+}
+
+function MoleculeViewer({ title, xyz, overlayXyz, onReady, selectedIndex, onSelectAtom }: Props) {
   const hostRef = useRef<HTMLDivElement>(null)
   const viewerRef = useRef<ViewerApi | null>(null)
   const viewerId = useId().replace(/:/g, '')
-  const [selected, setSelected] = useState<AtomInfo | null>(null)
+  const [localIndex, setLocalIndex] = useState<number | null>(null)
+  const atomIndex = selectedIndex === undefined ? localIndex : selectedIndex
+  const selected = atomIndex === null ? null : parseAtoms(xyz)[atomIndex]
+  const selection = useRef(atomIndex)
+  const selectAtom = useRef(onSelectAtom ?? setLocalIndex)
+
+  useLayoutEffect(() => {
+    selectAtom.current = onSelectAtom ?? setLocalIndex
+  }, [onSelectAtom])
+
+  useLayoutEffect(() => {
+    selection.current = atomIndex
+    if (viewerRef.current) highlightAtom(viewerRef.current, atomIndex)
+  }, [atomIndex])
 
   useEffect(() => {
     const el = hostRef.current
     if (!el || !xyz) return
     const lifecycle = new AbortController()
-    const atomMeta = parseAtoms(xyz)
-
-    setSelected(null)
+    setLocalIndex(null)
 
     ;(async () => {
       const mod = (await import('3dmol/build/3Dmol.js')) as {
@@ -81,20 +102,10 @@ function MoleculeViewer({ title, xyz, overlayXyz, onReady }: Props) {
       }
       viewer.setClickable({ model: 0 }, true, (atom) => {
         const i = typeof atom.index === 'number' ? atom.index : (atom.serial ?? 1) - 1
-        const meta = atomMeta[i] ?? {
-          index: i + 1,
-          elem: atom.elem ?? '?',
-        }
-        setSelected(meta)
-        viewer?.setStyle({ model: 0 }, DEFAULT_STYLE)
-        viewer?.setStyle(
-          { model: 0, index: i },
-          { stick: { radius: 0.16 }, sphere: { scale: 0.35 }, color: '#5947db' },
-        )
-        viewer?.render()
+        selectAtom.current(i)
       })
       viewer.zoomTo()
-      viewer.render()
+      highlightAtom(viewer, selection.current)
 
       const canvas = viewer.getCanvas?.() ?? el.querySelector('canvas')
       canvas?.addEventListener('wheel', (ev) => {
@@ -126,8 +137,7 @@ function MoleculeViewer({ title, xyz, overlayXyz, onReady }: Props) {
   function resetView() {
     const viewer = viewerRef.current
     if (!viewer) return
-    setSelected(null)
-    viewer.setStyle({ model: 0 }, DEFAULT_STYLE)
+    selectAtom.current(null)
     viewer.zoomTo()
     viewer.render()
   }
@@ -161,14 +171,32 @@ function MoleculeViewer({ title, xyz, overlayXyz, onReady }: Props) {
   )
 }
 
-function ViewerPair({ reactant, product, independent }: {
+function ViewerPair({ reactant, product, independent, productMapping }: {
   reactant: string
   product: string
   independent: boolean
+  productMapping?: readonly number[]
 }) {
   const pair = useRef<[ViewerApi | null, ViewerApi | null]>([null, null])
   const separate = useRef(independent)
   const relaying = useRef(false)
+  const [indices, setIndices] = useState<[number | null, number | null]>([null, null])
+  const [lastSelected, setLastSelected] = useState<0 | 1>(0)
+  const sharedIndex = indices[lastSelected]
+
+  function choose(side: 0 | 1, index: number | null) {
+    setLastSelected(side)
+    const mappedIndex = side === 1 && index !== null && productMapping
+      ? productMapping.indexOf(index)
+      : index
+    const next = mappedIndex === -1 ? null : mappedIndex
+    setIndices(([left, right]) => independent
+      ? (side === 0 ? [next, right] : [left, next])
+      : [next, next])
+  }
+
+  const productIndex = independent ? indices[1] : sharedIndex
+  const displayedProductIndex = productIndex === null ? null : productMapping?.[productIndex] ?? productIndex
 
   const relayView = useCallback((index: 0 | 1, view: number[]) => {
     const other = pair.current[index === 0 ? 1 : 0]
@@ -198,19 +226,20 @@ function ViewerPair({ reactant, product, independent }: {
   const rightReady = useCallback((viewer: ViewerApi | null) => ready(1, viewer), [ready])
   return (
     <div className="viewer-grid">
-      <MoleculeViewer title="Реагент" xyz={reactant} onReady={leftReady} />
-      <MoleculeViewer title="Продукт" xyz={product} onReady={rightReady} />
+      <MoleculeViewer title="Реагент" xyz={reactant} onReady={leftReady} selectedIndex={independent ? indices[0] : sharedIndex} onSelectAtom={(index) => choose(0, index)} />
+      <MoleculeViewer title="Продукт" xyz={product} onReady={rightReady} selectedIndex={displayedProductIndex} onSelectAtom={(index) => choose(1, index)} />
     </div>
   )
 }
 
-export function MoleculePair({ reactant, product, overlay, independent }: {
+export function MoleculePair({ reactant, product, overlay, independent, productMapping }: {
   reactant: string
   product: string
   overlay: boolean
   independent: boolean
+  productMapping?: readonly number[]
 }) {
   return overlay
     ? <MoleculeViewer title="Реагент и продукт (фиолетовый)" xyz={reactant} overlayXyz={product} />
-    : <ViewerPair reactant={reactant} product={product} independent={independent} />
+    : <ViewerPair reactant={reactant} product={product} independent={independent} productMapping={productMapping} />
 }

@@ -16,6 +16,10 @@ export type MappingReport = Metrics & {
   candidates: Metrics[]
 }
 
+function displayBonds(bonds: [number, number][]): string {
+  return bonds.length ? bonds.map(([a, b]) => `(${a + 1}, ${b + 1})`).join(', ') : 'Нет'
+}
+
 const statusLabel: Record<string, string> = {
   valid: 'Базовые проверки пройдены',
   alternative_selected: 'Выбран альтернативный вариант',
@@ -184,8 +188,8 @@ export function ReportView({ report, mapping, onSelect }: {
       <dl className="report-stats">
         <SummaryItem label="Атомы" value={summary.nAtoms ?? '—'} />
         <SummaryItem label="RMSD, Å" value={mapping?.alignment.rmsd_all.toFixed(4) ?? summary.rmsd ?? '—'} />
-        <SummaryItem label="Разорванные связи" value={summary.broken === '[]' || !summary.broken ? 'Нет' : summary.broken} />
-        <SummaryItem label="Образованные связи" value={summary.formed === '[]' || !summary.formed ? 'Нет' : summary.formed} />
+        <SummaryItem label="Разорванные связи" value={mapping ? displayBonds(mapping.broken_bonds) : summary.broken === '[]' || !summary.broken ? 'Нет' : summary.broken} />
+        <SummaryItem label="Образованные связи" value={mapping ? displayBonds(mapping.formed_bonds) : summary.formed === '[]' || !summary.formed ? 'Нет' : summary.formed} />
       </dl>
 
       {mapping && <Comparison mapping={mapping} onSelect={onSelect} />}

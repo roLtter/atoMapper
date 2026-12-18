@@ -439,6 +439,7 @@ export default function App() {
               product={previewOriginal ? originals[1] : productXyz}
               overlay={overlay}
               independent={independentViews}
+              productMapping={previewOriginal ? mappingReport?.mapping : undefined}
             />
           </section>
         )}
