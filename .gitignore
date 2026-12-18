@@ -1,6 +1,9 @@
 *.md
 !README.md
 !RELEASE_NOTES*.md
+/MAPPING_VERIFICATION.md
+/RELEASE_NOTES_v0.1.0.md
+/RELEASE_NOTES_NEXT.md
 
 context/
 

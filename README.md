@@ -1,18 +1,33 @@
 # atoMapper
 
-Готовит пары `reactant.xyz` / `product.xyz` к NEB в ORCA: одна нумерация атомов, отчёт по связям, 3D-превью.
+Готовит пары XYZ для расчётов NEB в ORCA. Сервис сопоставляет атомы, совмещает структуры, показывает изменения связей и экспортирует итоговые XYZ.
+
+## Быстрый старт
+
+```powershell
+docker compose up --build
+```
+
+Откройте интерфейс по адресу `http://localhost:3000`. Для облачного режима понадобится личный API-ключ Polza. Ручной режим не требует ключа.
 
 ## Режимы
 
 ### 1. Облако (polza.ai)
 
-Нужен `POLZA_API_KEY`. Загружаются два XYZ → mapping через `polza.ai` → `reactant_mapped.xyz`, `product_mapped.xyz`, `mapping.json`, `report.md` + 3D.
+Загрузите два исходных XYZ и введите личный API-ключ Polza. Ключ передаётся с запросом и не сохраняется в файлах задачи. Общий ключ из `.env` не используется.
 
 ### 2. Ручной
 
-1. **Подготовка** — локально только нормализация (центр + главные оси). После подготовки доступно скачивание `reactant_norm.xyz`, `product_norm.xyz`, `prompt.txt`.
-2. Отправляете их в свой чат GPT.
-3. **Импорт** — загружаете полученные файлы `reactant_mapped.xyz`, `product_mapped.xyz`, `mapping.json` → визуализация подробного отчёта + 3D.
+1. На этапе **Подготовка** загрузите исходную пару XYZ. Скачайте `reactant_norm.xyz`, `product_norm.xyz` и `prompt.txt`.
+2. Отправьте эти файлы в чат GPT. Промпт требует ответ из трёх вложений без сопроводительного текста: `mapping.json`, `reactant_mapped.xyz` и `product_mapped.xyz`. Реагент должен быть копией `reactant_norm.xyz`. В продукте GPT переставляет строки `product_norm.xyz` по `mapping.json` с сохранением координат.
+3. На этапе **Импорт ответа** загрузите все три файла из GPT и нажмите **Построить отчёт и 3D**.
+
+## Результат
+
+Оба режима используют общий обработчик. Он проверяет перестановку и элементы, сравнивает варианты с учётом симметрии и связности, затем совмещает структуры по Кэбшу. В отчёте можно сравнить исходное и выбранное соответствия, посмотреть RMSD, изменения связей и предупреждения. Список вариантов отсортирован в порядке предпочтения и позволяет пересчитать результат с другим соответствием.
+
+В 3D доступны исходные координаты, наложение продукта и раздельное управление камерами. Для дальнейшего расчёта скачайте `reactant_mapped.xyz` и `product_mapped.xyz` из atoMapper. Метрики и перестановка доступны в `mapping.json` и `report.md`.
+
 
 ## Архитектура
 
@@ -33,25 +48,31 @@ backend (Go / Gin)  ──jobs──►  chem-worker (FastAPI / RDKit)
 | `frontend/` | React, TypeScript, Tailwind v4, 3Dmol |
 | `backend/` | Go, Gin |
 | `chem-worker/` | Python, FastAPI, RDKit, numpy |
-| LLM | только polza.ai (`POLZA_API_KEY`) |
+| LLM | polza.ai с личным ключом пользователя |
 
-## Быстрый старт
+## Локальная разработка
+
+Создайте окружение в корне репозитория и установите зависимости Python.
 
 ```powershell
-copy .env.example .env
-# задать POLZA_API_KEY=
-# задать LLM_MODEL=
-
 python -m venv .venv
 .\.venv\Scripts\pip install -e ".\chem-worker[dev,api]"
+```
 
+Запустите три процесса в отдельных терминалах из корня репозитория.
+
+```powershell
 .\.venv\Scripts\python -m uvicorn mapper.api:app --app-dir chem-worker --host 127.0.0.1 --port 8000
+```
 
+```powershell
 cd backend
 go run ./cmd/server
+```
 
-cd ..\frontend
-npm install
+```powershell
+cd frontend
+npm ci
 npm run dev
 ```
 
@@ -61,12 +82,14 @@ UI: `http://127.0.0.1:5173` · API: `:8080` · worker: `:8000`
 
 | Метод | Путь | Назначение |
 |-------|------|------------|
-| POST | `/api/jobs` | облачный mapping (`reactant`, `product`) |
+| POST | `/api/jobs` | облачное сопоставление (`reactant`, `product`, обязательный `api_key`) |
 | POST | `/api/jobs/normalize` | ручная подготовка |
-| POST | `/api/jobs/from-mapping` | импорт (`reactant`, `product`, `mapping`) |
+| POST | `/api/jobs/from-mapping` | импорт трёх файлов из GPT (поля `reactant`, `product`, `mapping`) |
+| POST | `/api/jobs/:id/candidates/:index` | выбор проверенного варианта по индексу в отчёте |
+| POST | `/api/jobs/:id/cancel` | отмена выполняющейся задачи |
 | GET | `/api/jobs/:id` | статус |
 | GET | `/api/jobs/:id/files/:name` | артефакты |
-| GET | `/api/llm` | модель / ключ polza |
+| GET | `/api/llm` | признак обязательного личного ключа |
 
 ## Тесты
 
@@ -74,17 +97,20 @@ UI: `http://127.0.0.1:5173` · API: `:8080` · worker: `:8000`
 .\.venv\Scripts\python -m pytest chem-worker/tests -q
 ```
 
-## Docker
-
-Базовый стек (frontend + api + chem-worker), без Redis/MinIO:
+## CLI
 
 ```powershell
-docker compose up --build
+$env:PYTHONPATH = "chem-worker"
+.\.venv\Scripts\python -m mapper prepare reactant.xyz product.xyz --out prep
+.\.venv\Scripts\python -m mapper import reactant_mapped.xyz product_mapped.xyz mapping.json --out result
+.\.venv\Scripts\python -m mapper map reactant.xyz product.xyz --out result
 ```
 
-UI: http://localhost:3000
+Команда `map` запрашивает личный ключ Polza без отображения при вводе. Команды `prepare` и `import` работают локально.
 
-Redis/MinIO опционально (если Docker Hub доступен):
+## Docker с Redis и MinIO
+
+Основной стек запускается без Redis и MinIO. Для дополнительного профиля используйте:
 
 ```powershell
 docker compose --profile extras up --build
