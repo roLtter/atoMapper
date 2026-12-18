@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import itertools
+from time import perf_counter
 
 import networkx as nx
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 from mapper.align import apply_transform, kabsch
-from mapper.metrics import evaluate_candidate
+from mapper.metrics import evaluate_candidate, heavy_alignment_defined, rank_candidates
 from mapper.molecule import Molecule
 
 def bond_graph(mol: Molecule, *, heavy_only: bool = False) -> nx.Graph:
@@ -32,20 +33,9 @@ def isomorphic_mappings(
     *,
     max_isos: int = 64,
 ) -> list[list[int]]:
-    g1 = bond_graph(reactant)
-    g2 = bond_graph(product)
-    if not nx.is_isomorphic(g1, g2, node_match=_node_match):
-        return []
-
-    matcher = nx.algorithms.isomorphism.GraphMatcher(g1, g2, node_match=_node_match)
-    mappings: list[list[int]] = []
-    for iso in itertools.islice(matcher.isomorphisms_iter(), max_isos):
-        m = [-1] * reactant.n_atoms
-        for r, p in iso.items():
-            m[r] = p
-        if all(x >= 0 for x in m):
-            mappings.append(m)
+    mappings, _, _ = search_isomorphisms(reactant, product, max_maps=max_isos, full_graph=True)
     return mappings
+
 
 def _neighbors(mol: Molecule, idx: int) -> list[int]:
     out = []
@@ -202,7 +192,7 @@ def _assign_hydrogens_min_bond_changes(
         cost = np.zeros((len(hrs), len(cand)))
         for a, ri in enumerate(hrs):
             for b, mi in enumerate(cand):
-                cost[a, b] = np.linalg.norm(reactant.coords[ri] - aligned[mi])
+                cost[a, b] = np.sum((reactant.coords[ri] - aligned[mi]) ** 2)
         rows, cols = linear_sum_assignment(cost)
         for r, c in zip(rows, cols, strict=True):
             mapping[hrs[r]] = cand[c]
@@ -249,58 +239,129 @@ def _assign_hydrogens_min_bond_changes(
 def mapping_from_heavy_map(reactant: Molecule, product: Molecule, heavy_map: dict[int, int]) -> list[int]:
     return _assign_hydrogens_min_bond_changes(reactant, product, heavy_map)
 
-def heavy_then_hydrogen_mapping(reactant: Molecule, product: Molecule) -> list[int]:
-    g1 = bond_graph(reactant, heavy_only=True)
-    g2 = bond_graph(product, heavy_only=True)
-    if nx.is_isomorphic(g1, g2, node_match=_node_match):
-        matcher = nx.algorithms.isomorphism.GraphMatcher(g1, g2, node_match=_node_match)
-        best = None
-        best_rmsd = float("inf")
-        for iso in itertools.islice(matcher.isomorphisms_iter(), 48):
-            idxs_r = list(iso.keys())
-            _, _, r = kabsch(reactant.coords[idxs_r], product.coords[[iso[i] for i in idxs_r]])
-            if r < best_rmsd:
-                best_rmsd = r
-                best = iso
-        if best is not None:
-            return mapping_from_heavy_map(reactant, product, best)
-    return mapping_from_heavy_map(reactant, product, _match_heavy_by_distance(reactant, product))
+class SearchLimit(Exception):
+    pass
+
+
+class BoundedMatcher(nx.algorithms.isomorphism.GraphMatcher):
+    def __init__(self, g1, g2, check_budget):
+        super().__init__(g1, g2, node_match=lambda a, b: a == b)
+        self.check_budget = check_budget
+
+    def syntactic_feasibility(self, G1_node, G2_node):
+        self.check_budget()
+        return super().syntactic_feasibility(G1_node, G2_node)
+
+
+def _terminal_hydrogens(mol, graph):
+    groups = {i: [] for i in mol.heavy_indices()}
+    for i, element in enumerate(mol.symbols):
+        if element == "H":
+            neighbors = list(graph[i])
+            if len(neighbors) != 1 or neighbors[0] not in groups:
+                return None
+            groups[neighbors[0]].append(i)
+    return groups
+
+
+def _terminal_assignments(reactant, product, iso, r_groups, p_groups, check_budget):
+    indices = sorted(iso)
+    R, t, _ = kabsch(reactant.coords[indices], product.coords[[iso[i] for i in indices]])
+    aligned = apply_transform(product.coords, R, t)
+    mapping = [-1] * reactant.n_atoms
+    alternatives = []
+    for i, j in sorted(iso.items()):
+        check_budget()
+        mapping[i] = j
+        rs, ps = r_groups[i], p_groups[j]
+        if not rs:
+            continue
+        cost = ((reactant.coords[rs, None] - aligned[ps]) ** 2).sum(axis=2)
+        rows, cols = linear_sum_assignment(cost)
+        for r, c in zip(rows, cols):
+            mapping[rs[r]] = ps[c]
+        if len(rs) > 1:
+            # The next-best assignment must omit at least one selected edge.
+            runner_up = None
+            for r, c in zip(rows, cols):
+                check_budget()
+                constrained = cost.copy()
+                constrained[r, c] = np.inf
+                rr, cc = linear_sum_assignment(constrained)
+                variant = (float(cost[rr, cc].sum()), tuple(ps[k] for k in cc))
+                runner_up = variant if runner_up is None else min(runner_up, variant)
+            alternatives.append((rs, runner_up[1]))
+    yield mapping
+    for rs, ps in alternatives:
+        other = mapping.copy()
+        for i, j in zip(rs, ps):
+            other[i] = j
+        yield other
+
+
+def search_isomorphisms(reactant, product, *, max_maps=256, seconds=5.0, cancelled=None,
+                        full_graph=False, on_mapping=None):
+    """Return full graph mappings, a truncation flag and the number of graph states scored."""
+    deadline = perf_counter() + seconds
+
+    def check_budget():
+        if cancelled is not None and cancelled():
+            raise InterruptedError("mapping search cancelled")
+        if perf_counter() >= deadline:
+            raise SearchLimit
+
+    g1, g2 = bond_graph(reactant), bond_graph(product)
+    r_groups, p_groups = _terminal_hydrogens(reactant, g1), _terminal_hydrogens(product, g2)
+    use_heavy = (not full_graph and r_groups is not None and p_groups is not None
+                 and heavy_alignment_defined(reactant.coords[reactant.heavy_indices()])
+                 and heavy_alignment_defined(product.coords[product.heavy_indices()]))
+    if use_heavy:
+        g1, g2 = bond_graph(reactant, heavy_only=True), bond_graph(product, heavy_only=True)
+        for graph, groups in ((g1, r_groups), (g2, p_groups)):
+            nx.set_node_attributes(graph, {i: len(h) for i, h in groups.items()}, "terminal_H")
+
+    mappings = []
+    count = 0
+    try:
+        for iso in BoundedMatcher(g1, g2, check_budget).isomorphisms_iter():
+            check_budget()
+            if count >= max_maps:
+                raise SearchLimit
+            count += 1
+            variants = (_terminal_assignments(reactant, product, iso, r_groups, p_groups, check_budget)
+                        if use_heavy else ([iso[i] for i in range(reactant.n_atoms)],))
+            for mapping in variants:
+                check_budget()
+                if on_mapping is not None:
+                    on_mapping(mapping)
+                mappings.append(mapping)
+    except SearchLimit:
+        return mappings, True, count
+    return mappings, False, count
+
+
+def reaction_candidates(reactant, product, baseline):
+    yield mapping_from_heavy_map(reactant, product, _match_heavy_by_distance(reactant, product))
+    # Keep local changes bounded, including swaps of hydrogens across donor sites.
+    pairs = ((i, j) for i in range(reactant.n_atoms) for j in range(i + 1, reactant.n_atoms)
+             if reactant.symbols[i] == reactant.symbols[j])
+    for i, j in itertools.islice(pairs, 64):
+        alternative = baseline.copy()
+        alternative[i], alternative[j] = alternative[j], alternative[i]
+        yield alternative
+
 
 def generate_candidates(reactant: Molecule, product: Molecule, *, top_k: int = 8) -> list[list[int]]:
-    seen: set[tuple[int, ...]] = set()
-    mappings: list[list[int]] = []
+    mappings, _, _ = search_isomorphisms(reactant, product)
+    if not mappings:
+        mappings = list(reaction_candidates(reactant, product, list(range(reactant.n_atoms))))
+    valid = dict.fromkeys(tuple(m) for m in mappings
+                          if all(reactant.symbols[i] == product.symbols[j] for i, j in enumerate(m)))
+    return [c.mapping for c in rank_candidates(reactant, product, list(valid))[:top_k]]
 
-    def add(m: list[int]) -> None:
-        key = tuple(m)
-        if key in seen:
-            return
-        if sorted(m) != list(range(len(m))):
-            return
-        seen.add(key)
-        mappings.append(m)
 
-    for m in isomorphic_mappings(reactant, product):
-        add(m)
-
-    heavy_maps = enumerate_heavy_maps(reactant, product)
-    if not heavy_maps:
-        heavy_maps = [_match_heavy_by_distance(reactant, product)]
-        g1 = bond_graph(reactant, heavy_only=True)
-        g2 = bond_graph(product, heavy_only=True)
-        if nx.is_isomorphic(g1, g2, node_match=_node_match):
-            matcher = nx.algorithms.isomorphism.GraphMatcher(g1, g2, node_match=_node_match)
-            for iso in itertools.islice(matcher.isomorphisms_iter(), 24):
-                heavy_maps.append(dict(iso))
-
-    heavy_maps = sorted(heavy_maps, key=lambda hm: _heavy_bond_changes(reactant, product, hm))[:12]
-    for hm in heavy_maps:
-        add(mapping_from_heavy_map(reactant, product, hm))
-
-    add(heavy_then_hydrogen_mapping(reactant, product))
-    add(list(range(reactant.n_atoms)))
-
-    ranked = sorted(
-        (evaluate_candidate(reactant, product, m) for m in mappings),
-        key=lambda c: (c.n_bond_changes, c.rmsd, c.max_displacement),
-    )
-    return [c.mapping for c in ranked[:top_k]]
+def heavy_then_hydrogen_mapping(reactant: Molecule, product: Molecule) -> list[int]:
+    matches, _, _ = search_isomorphisms(reactant, product)
+    if matches:
+        return rank_candidates(reactant, product, matches)[0].mapping
+    return mapping_from_heavy_map(reactant, product, _match_heavy_by_distance(reactant, product))

@@ -7,7 +7,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -61,7 +61,7 @@ class LLMConfig:
     provider: str = "polza"
     base_url: str = "https://polza.ai/api/v1"
     model: str = "openai/gpt-5.6-sol"
-    api_key: str = ""
+    api_key: str = field(default="", repr=False)
     timeout_s: float = 600.0
     temperature: float = 0.2
     max_rpm: int = 30
@@ -75,7 +75,6 @@ class LLMConfig:
             provider="polza",
             base_url=os.getenv("LLM_BASE_URL", cls.base_url).rstrip("/"),
             model=os.getenv("LLM_MODEL", cls.model),
-            api_key=os.getenv("POLZA_API_KEY", os.getenv("LLM_API_KEY", "")),
             timeout_s=float(os.getenv("LLM_TIMEOUT_S", cls.timeout_s)),
             temperature=float(os.getenv("LLM_TEMPERATURE", cls.temperature)),
             max_rpm=int(os.getenv("LLM_MAX_RPM", cls.max_rpm)),
@@ -135,16 +134,14 @@ def extract_json_object(text: str | None) -> dict[str, Any]:
 
 def _coerce_mapping(mapping: Any) -> list[int]:
     if isinstance(mapping, list) and mapping:
-        return [int(x) for x in mapping]
+        return mapping
     if isinstance(mapping, dict) and mapping:
-        items = [(int(k), int(v)) for k, v in mapping.items()]
-        n = max(i for i, _ in items) + 1
-        out = [-1] * n
-        for i, j in items:
-            out[i] = j
-        if any(x < 0 for x in out):
-            raise ValueError(f"incomplete mapping dict: {mapping}")
-        return out
+        if any(type(v) is not int for v in mapping.values()):
+            raise ValueError("mapping indices must be integers")
+        indices = [str(i) for i in range(len(mapping))]
+        if set(indices) != mapping.keys():
+            raise ValueError("incomplete mapping dict")
+        return [mapping[i] for i in indices]
     raise ValueError(f"LLM JSON missing mapping list; got {type(mapping).__name__}")
 
 
@@ -164,8 +161,6 @@ def normalize_mapping_answer(answer: dict[str, Any]) -> dict[str, Any]:
             "broken": bc.get("broken") or [],
             "formed": bc.get("formed") or [],
         }
-    if "confidence" not in out:
-        out["confidence"] = 0.5
     if "reasoning_steps" not in out or not isinstance(out["reasoning_steps"], list):
         out["reasoning_steps"] = []
     return out
@@ -242,8 +237,8 @@ def _http_error_detail(resp: httpx.Response) -> str:
     low = detail.lower()
     if resp.status_code == 403 and "security policy" in low:
         return (
-            f"{detail} — Cloudflare/провайдер блокирует этот IP/регион. "
-            "Нужен VPN/прокси (LLM_HTTP_PROXY)."
+            f"{detail} РІР‚вЂќ Cloudflare/Р С—РЎР‚Р С•Р Р†Р В°Р в„–Р Т‘Р ВµРЎР‚ Р В±Р В»Р С•Р С”Р С‘РЎР‚РЎС“Р ВµРЎвЂљ РЎРЊРЎвЂљР С•РЎвЂљ IP/РЎР‚Р ВµР С–Р С‘Р С•Р Р…. "
+            "Р СњРЎС“Р В¶Р ВµР Р… VPN/Р С—РЎР‚Р С•Р С”РЎРѓР С‘ (LLM_HTTP_PROXY)."
         )
     if resp.status_code == 429:
         return f"LLM rate limit: {detail}"
@@ -286,7 +281,7 @@ class PolzaProvider(LLMProvider):
     def __init__(self, config: LLMConfig | None = None) -> None:
         self.config = config or LLMConfig.from_env()
         if not self.config.api_key:
-            raise ValueError("Set POLZA_API_KEY in .env")
+            raise ValueError("A personal Polza API key is required")
 
     def chat_json(
         self,
@@ -338,7 +333,7 @@ class PolzaProvider(LLMProvider):
                         proxy=self.config.http_proxy,
                     )
                 if resp.status_code >= 400:
-                    raise RuntimeError(_http_error_detail(resp))
+                    raise RuntimeError(_http_error_detail(resp).replace(self.config.api_key, "[redacted]"))
                 data = resp.json()
                 content, finish = _choice_meta(data)
                 if content:
@@ -346,7 +341,7 @@ class PolzaProvider(LLMProvider):
                 if not content:
                     raise ValueError(f"LLM returned no content (finish_reason={finish})")
                 try:
-                    return normalize_mapping_answer(extract_json_object(content))
+                    return extract_json_object(content)
                 except Exception as parse_exc:
                     raise ValueError(
                         f"invalid LLM JSON (finish_reason={finish}): {parse_exc}"

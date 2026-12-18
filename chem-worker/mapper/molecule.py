@@ -13,10 +13,15 @@ class Molecule:
     charge: int = 0
     multiplicity: int = 1
 
+    bond_method: str = "provided"
+    bond_warnings: list[str] = field(default_factory=list)
+
     def __post_init__(self) -> None:
         self.coords = np.asarray(self.coords, dtype=float)
         if self.coords.ndim != 2 or self.coords.shape[1] != 3:
             raise ValueError("coords must have shape (n_atoms, 3)")
+        if not np.isfinite(self.coords).all():
+            raise ValueError("coordinates must be finite")
         if len(self.symbols) != len(self.coords):
             raise ValueError("symbols and coords length mismatch")
 
@@ -40,6 +45,8 @@ class Molecule:
             bonds=set(self.bonds),
             charge=self.charge,
             multiplicity=self.multiplicity,
+            bond_method=self.bond_method,
+            bond_warnings=list(self.bond_warnings),
         )
 
     def reorder(self, mapping: list[int]) -> Molecule:
@@ -56,4 +63,6 @@ class Molecule:
             bonds=bonds,
             charge=self.charge,
             multiplicity=self.multiplicity,
+            bond_method=self.bond_method,
+            bond_warnings=list(self.bond_warnings),
         )

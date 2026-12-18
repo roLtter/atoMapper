@@ -21,10 +21,11 @@ import (
 type Status string
 
 const (
-	StatusQueued  Status = "queued"
-	StatusRunning Status = "running"
-	StatusDone    Status = "done"
-	StatusFailed  Status = "failed"
+	StatusQueued    Status = "queued"
+	StatusRunning   Status = "running"
+	StatusDone      Status = "done"
+	StatusFailed    Status = "failed"
+	StatusCancelled Status = "cancelled"
 )
 
 type Job struct {
@@ -37,12 +38,14 @@ type Job struct {
 }
 
 type Service struct {
-	cfg    Config
-	rdb    *redis.Client
-	store  *objectStore
-	mu     sync.Mutex
-	memory map[string]*Job
-	client *http.Client
+	cfg      Config
+	rdb      *redis.Client
+	store    *objectStore
+	mu       sync.Mutex
+	memory   map[string]*Job
+	client   *http.Client
+	activeMu sync.Mutex
+	active   map[string]context.CancelFunc
 }
 
 func NewService(cfg Config) (*Service, error) {
@@ -52,6 +55,7 @@ func NewService(cfg Config) (*Service, error) {
 	s := &Service{
 		cfg:    cfg,
 		memory: map[string]*Job{},
+		active: map[string]context.CancelFunc{},
 		client: &http.Client{Timeout: 30 * time.Minute},
 	}
 	s.rdb = redis.NewClient(&redis.Options{Addr: cfg.RedisAddr})
@@ -69,7 +73,11 @@ func NewService(cfg Config) (*Service, error) {
 	return s, nil
 }
 
-func (s *Service) CreateMapJob(reactant, product []byte, model string) (*Job, error) {
+func (s *Service) CreateMapJob(reactant, product []byte, model, apiKey string) (*Job, error) {
+	apiKey = strings.TrimSpace(apiKey)
+	if apiKey == "" {
+		return nil, fmt.Errorf("a personal Polza API key is required")
+	}
 	if err := s.validatePair(reactant, product); err != nil {
 		return nil, err
 	}
@@ -91,7 +99,7 @@ func (s *Service) CreateMapJob(reactant, product []byte, model string) (*Job, er
 	if err := s.saveJob(job); err != nil {
 		return nil, err
 	}
-	go s.runMap(id, reactant, product, model)
+	go s.runMap(id, reactant, product, model, apiKey)
 	return job, nil
 }
 
@@ -105,12 +113,6 @@ func (s *Service) CreateNormalizeJob(reactant, product []byte) (*Job, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "reactant.xyz"), reactant, 0o644); err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(filepath.Join(dir, "product.xyz"), product, 0o644); err != nil {
-		return nil, err
-	}
 	meta := map[string]any{"kind": "normalize"}
 	b, _ := json.Marshal(meta)
 	_ = os.WriteFile(filepath.Join(dir, "meta.json"), b, 0o644)
@@ -122,6 +124,10 @@ func (s *Service) CreateNormalizeJob(reactant, product []byte) (*Job, error) {
 }
 
 func (s *Service) CreateFromMappingJob(reactant, product, mapping []byte) (*Job, error) {
+	return s.createMappingJob(reactant, product, mapping, nil)
+}
+
+func (s *Service) createMappingJob(reactant, product, mapping, preferred []byte) (*Job, error) {
 	if err := s.validatePair(reactant, product); err != nil {
 		return nil, err
 	}
@@ -149,44 +155,85 @@ func (s *Service) CreateFromMappingJob(reactant, product, mapping []byte) (*Job,
 	if err := s.saveJob(job); err != nil {
 		return nil, err
 	}
-	go s.runFromMapping(id, reactant, product, mapping)
+	go s.runFromMapping(id, reactant, product, mapping, preferred)
 	return job, nil
+}
+
+func (s *Service) resultInputs(id string) (reactant, product []byte, err error) {
+	if parsed, parseErr := uuid.Parse(id); parseErr != nil || parsed.String() != id {
+		return nil, nil, fmt.Errorf("invalid job ID")
+	}
+	job, err := s.GetJob(id)
+	if err != nil || job.Status != StatusDone || job.Kind == "normalize" {
+		return nil, nil, fmt.Errorf("source job is unavailable")
+	}
+	dir := filepath.Join(s.cfg.DataDir, id)
+	reactant, err = os.ReadFile(filepath.Join(dir, "reactant_original.xyz"))
+	if err != nil {
+		return nil, nil, err
+	}
+	product, err = os.ReadFile(filepath.Join(dir, "product_original.xyz"))
+	return reactant, product, err
+}
+
+func (s *Service) SelectCandidate(id string, index int) (*Job, error) {
+	reactant, product, err := s.resultInputs(id)
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(filepath.Join(s.cfg.DataDir, id, "mapping.json"))
+	if err != nil {
+		return nil, err
+	}
+	var result struct {
+		RawMapping []int    `json:"raw_mapping"`
+		Confidence *float64 `json:"llm_confidence"`
+		Candidates []struct {
+			Mapping []int `json:"mapping"`
+		} `json:"candidates"`
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		return nil, err
+	}
+	if index < 0 || index >= len(result.Candidates) || result.RawMapping == nil {
+		return nil, fmt.Errorf("unknown mapping candidate")
+	}
+	proposal, err := json.Marshal(map[string]any{"mapping": result.RawMapping, "confidence": result.Confidence})
+	if err != nil {
+		return nil, err
+	}
+	preferred, err := json.Marshal(result.Candidates[index].Mapping)
+	if err != nil {
+		return nil, err
+	}
+	return s.createMappingJob(reactant, product, proposal, preferred)
 }
 
 func (s *Service) GetJob(id string) (*Job, error) {
 	return s.loadJob(id)
 }
 
-func (s *Service) LLMStatus() (map[string]any, error) {
-	url := strings.TrimRight(s.cfg.ChemWorkerURL, "/") + "/llm"
-	resp, err := s.client.Get(url)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("%s", string(body))
-	}
-	var out map[string]any
-	if err := json.Unmarshal(body, &out); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
 func (s *Service) OpenFile(id, name string) (string, error) {
+	if parsed, err := uuid.Parse(id); err != nil || parsed.String() != id {
+		return "", fmt.Errorf("invalid job ID")
+	}
 	allowed := map[string]bool{
-		"reactant_mapped.xyz": true,
-		"product_mapped.xyz":  true,
-		"reactant_norm.xyz":   true,
-		"product_norm.xyz":    true,
-		"prompt.txt":          true,
-		"mapping.json":        true,
-		"report.md":           true,
+		"reactant_original.xyz": true,
+		"product_original.xyz":  true,
+		"reactant_mapped.xyz":   true,
+		"product_mapped.xyz":    true,
+		"reactant_norm.xyz":     true,
+		"product_norm.xyz":      true,
+		"prompt.txt":            true,
+		"mapping.json":          true,
+		"report.md":             true,
 	}
 	if !allowed[name] {
 		return "", fmt.Errorf("unknown file")
+	}
+	job, err := s.GetJob(id)
+	if err != nil || job.Status != StatusDone {
+		return "", fmt.Errorf("job artifacts are unavailable")
 	}
 	path := filepath.Join(s.cfg.DataDir, id, name)
 	if _, err := os.Stat(path); err != nil {
@@ -205,8 +252,7 @@ func (s *Service) validatePair(reactant, product []byte) error {
 	return validateXYZAtomCount(product, s.cfg.MaxAtoms)
 }
 
-func (s *Service) runMap(id string, reactant, product []byte, model string) {
-	_ = s.update(id, StatusRunning, "chem-worker", "")
+func (s *Service) runMap(id string, reactant, product []byte, model, apiKey string) {
 	body := &bytes.Buffer{}
 	w := multipart.NewWriter(body)
 	_ = writeFileField(w, "reactant", "reactant.xyz", reactant)
@@ -214,14 +260,17 @@ func (s *Service) runMap(id string, reactant, product []byte, model string) {
 	if model != "" {
 		_ = w.WriteField("model", model)
 	}
+	if apiKey != "" {
+		_ = w.WriteField("api_key", apiKey)
+	}
 	_ = w.Close()
 	s.finishWorkerCall(id, "/map", body, w.FormDataContentType(), []string{
+		"reactant_original.xyz", "product_original.xyz",
 		"reactant_mapped.xyz", "product_mapped.xyz", "mapping.json", "report.md",
 	})
 }
 
 func (s *Service) runNormalize(id string, reactant, product []byte) {
-	_ = s.update(id, StatusRunning, "chem-worker", "")
 	body := &bytes.Buffer{}
 	w := multipart.NewWriter(body)
 	_ = writeFileField(w, "reactant", "reactant.xyz", reactant)
@@ -232,65 +281,104 @@ func (s *Service) runNormalize(id string, reactant, product []byte) {
 	})
 }
 
-func (s *Service) runFromMapping(id string, reactant, product, mapping []byte) {
-	_ = s.update(id, StatusRunning, "chem-worker", "")
+func (s *Service) runFromMapping(id string, reactant, product, mapping, preferred []byte) {
 	body := &bytes.Buffer{}
 	w := multipart.NewWriter(body)
 	_ = writeFileField(w, "reactant", "reactant_mapped.xyz", reactant)
 	_ = writeFileField(w, "product", "product_mapped.xyz", product)
 	_ = writeFileField(w, "mapping", "mapping.json", mapping)
+	route := "/from-mapping"
+	if preferred != nil {
+		route = "/select-candidate"
+		_ = w.WriteField("preferred", string(preferred))
+	}
 	_ = w.Close()
-	s.finishWorkerCall(id, "/from-mapping", body, w.FormDataContentType(), []string{
+	s.finishWorkerCall(id, route, body, w.FormDataContentType(), []string{
+		"reactant_original.xyz", "product_original.xyz",
 		"reactant_mapped.xyz", "product_mapped.xyz", "mapping.json", "report.md",
 	})
 }
 
+func (s *Service) CancelJob(id string) error {
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	cancel, ok := s.active[id]
+	if !ok {
+		return fmt.Errorf("job is not running")
+	}
+	cancel()
+	return nil
+}
+
 func (s *Service) finishWorkerCall(id, path string, body *bytes.Buffer, contentType string, files []string) {
-	req, err := http.NewRequest(http.MethodPost, strings.TrimRight(s.cfg.ChemWorkerURL, "/")+path, body)
-	if err != nil {
+	ctx, cancel := context.WithCancel(context.Background())
+	s.activeMu.Lock()
+	s.active[id] = cancel
+	s.activeMu.Unlock()
+	_ = s.update(id, StatusRunning, "chem-worker", "")
+
+	err := s.callWorker(ctx, id, path, body, contentType, files)
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	delete(s.active, id)
+	switch {
+	case ctx.Err() != nil:
+		_ = s.update(id, StatusCancelled, "cancelled", "")
+	case err != nil:
 		_ = s.update(id, StatusFailed, "error", err.Error())
-		return
+	default:
+		_ = s.update(id, StatusDone, "done", "")
+	}
+	cancel()
+}
+
+func (s *Service) callWorker(ctx context.Context, id, path string, body *bytes.Buffer, contentType string, files []string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(s.cfg.ChemWorkerURL, "/")+path, body)
+	if err != nil {
+		return err
 	}
 	req.Header.Set("Content-Type", contentType)
 	resp, err := s.client.Do(req)
 	if err != nil {
-		_ = s.update(id, StatusFailed, "error", err.Error())
-		return
+		return err
 	}
 	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
 	if resp.StatusCode >= 300 {
-		_ = s.update(id, StatusFailed, "error", string(respBody))
-		return
+		return fmt.Errorf("chem-worker %s: %s", resp.Status, respBody)
 	}
 
 	var mapped struct {
 		JobID string `json:"job_id"`
 	}
 	if err := json.Unmarshal(respBody, &mapped); err != nil {
-		_ = s.update(id, StatusFailed, "error", err.Error())
-		return
+		return err
 	}
 
 	for _, name := range files {
 		dest := filepath.Join(s.cfg.DataDir, id, name)
-		if err := s.fetchWorkerFile(mapped.JobID, name, dest); err != nil {
-			_ = s.update(id, StatusFailed, "error", err.Error())
-			return
+		if err := s.fetchWorkerFile(ctx, mapped.JobID, name, dest); err != nil {
+			return err
 		}
 		if s.store != nil && s.store.enabled() {
-			if err := s.store.putFile(id, name, dest); err != nil {
-				_ = s.update(id, StatusFailed, "error", fmt.Sprintf("minio upload: %v", err))
-				return
+			if err := s.store.putFile(ctx, id, name, dest); err != nil {
+				return fmt.Errorf("minio upload: %w", err)
 			}
 		}
 	}
-	_ = s.update(id, StatusDone, "done", "")
+	return nil
 }
 
-func (s *Service) fetchWorkerFile(workerJobID, name, dest string) error {
+func (s *Service) fetchWorkerFile(ctx context.Context, workerJobID, name, dest string) error {
 	url := fmt.Sprintf("%s/jobs/%s/files/%s", strings.TrimRight(s.cfg.ChemWorkerURL, "/"), workerJobID, name)
-	resp, err := s.client.Get(url)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := s.client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -323,8 +411,11 @@ func validateXYZAtomCount(data []byte, maxAtoms int) error {
 		return fmt.Errorf("empty xyz")
 	}
 	var n int
-	if _, err := fmt.Sscanf(strings.TrimSpace(string(lines[0])), "%d", &n); err != nil {
+	if _, err := fmt.Sscanf(strings.TrimSpace(strings.TrimPrefix(string(lines[0]), "\ufeff")), "%d", &n); err != nil {
 		return fmt.Errorf("invalid xyz atom count")
+	}
+	if n < 1 {
+		return fmt.Errorf("atom count must be positive")
 	}
 	if n > maxAtoms {
 		return fmt.Errorf("atom limit is %d", maxAtoms)

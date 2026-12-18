@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useState } from 'react'
-import { MoleculeViewer } from './MoleculeViewer'
-import { ReportView } from './ReportView'
+import { useEffect, useState } from 'react'
+import { ArrowRight, Atom, Box, Cloud, FileCheck2, Hand, KeyRound, LoaderCircle, UploadCloud } from 'lucide-react'
+import reactionProfile from './assets/reaction-profile.svg'
+import { MoleculePair } from './MoleculeViewer'
+import { ReportView, type MappingReport } from './ReportView'
 
 type Mode = 'cloud' | 'manual'
 type ManualStep = 'prep' | 'import'
@@ -48,6 +50,12 @@ export default function App() {
   const [mappedReactant, setMappedReactant] = useState<File | null>(null)
   const [mappedProduct, setMappedProduct] = useState<File | null>(null)
   const [mappingJson, setMappingJson] = useState<File | null>(null)
+  const [preparedId, setPreparedId] = useState<string | null>(null)
+  const [mappingReport, setMappingReport] = useState<MappingReport | null>(null)
+  const [originals, setOriginals] = useState<[string, string]>(['', ''])
+  const [previewOriginal, setPreviewOriginal] = useState(false)
+  const [overlay, setOverlay] = useState(false)
+  const [independentViews, setIndependentViews] = useState(false)
   const [jobId, setJobId] = useState<string | null>(null)
   const [job, setJob] = useState<Job | null>(null)
   const [report, setReport] = useState('')
@@ -55,30 +63,14 @@ export default function App() {
   const [productXyz, setProductXyz] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  const [llmInfo, setLlmInfo] = useState('')
+  const [apiKey, setApiKey] = useState('')
 
-  const canCloud = useMemo(() => !!reactant && !!product && !busy, [reactant, product, busy])
-  const canImport = useMemo(
-    () => !!mappedReactant && !!mappedProduct && !!mappingJson && !busy,
-    [mappedReactant, mappedProduct, mappingJson, busy],
-  )
+  const canUploadPair = !!reactant && !!product && !busy
+  const canCloud = canUploadPair && !!apiKey.trim()
+  const canImport = !!mappingJson && !!mappedReactant && !!mappedProduct && !busy
   const done = job?.status === 'done' && !!jobId
-  const isPrepJob = job?.kind === 'normalize' || (done && manualStep === 'prep' && mode === 'manual')
-  const showMappedView =
-    done &&
-    (mode === 'cloud' || (mode === 'manual' && manualStep === 'import')) &&
-    (!!reactantXyz || !!productXyz)
-
-  useEffect(() => {
-    fetch('/api/llm')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (!data) return
-        const key = data.api_key_set ? 'ключ задан' : `нет ключа (${data.api_key_env})`
-        setLlmInfo(`${data.provider} · ${data.model} · ${key}`)
-      })
-      .catch(() => setLlmInfo(''))
-  }, [])
+  const isPrepJob = job?.kind === 'normalize'
+  const showMappedView = done && !isPrepJob && !!reactantXyz && !!productXyz
 
   useEffect(() => {
     if (!jobId) return
@@ -91,20 +83,32 @@ export default function App() {
         if (stop) return
         setJob(data)
         if (data.status === 'done') {
-          const kind = data.kind || (mode === 'manual' && manualStep === 'prep' ? 'normalize' : 'map')
-          if (kind === 'normalize') {
-            const reportRes = await fetch(`/api/jobs/${jobId}/files/report.md`)
-            if (reportRes.ok) setReport(await reportRes.text())
-          } else {
-            const [reportRes, rXyz, pXyz] = await Promise.all([
-              fetch(`/api/jobs/${jobId}/files/report.md`),
-              fetch(`/api/jobs/${jobId}/files/reactant_mapped.xyz`),
-              fetch(`/api/jobs/${jobId}/files/product_mapped.xyz`),
-            ])
-            if (reportRes.ok) setReport(await reportRes.text())
-            if (rXyz.ok) setReactantXyz(await rXyz.text())
-            if (pXyz.ok) setProductXyz(await pXyz.text())
+          const readFile = async (name: string) => {
+            const file = await fetch('/api/jobs/' + jobId + '/files/' + name)
+            if (!file.ok) throw new Error(await file.text())
+            return file.text()
           }
+          if (data.kind === 'normalize') {
+            const content = await readFile('report.md')
+            if (stop) return
+            setReport(content)
+            setPreparedId(jobId)
+          } else {
+            const [content, rXyz, pXyz, metrics, originalR, originalP] = await Promise.all([
+              readFile('report.md'), readFile('reactant_mapped.xyz'), readFile('product_mapped.xyz'),
+              readFile('mapping.json'), readFile('reactant_original.xyz'), readFile('product_original.xyz'),
+            ])
+            if (stop) return
+            setReport(content)
+            setReactantXyz(rXyz)
+            setProductXyz(pXyz)
+            setMappingReport(JSON.parse(metrics) as MappingReport)
+            setOriginals([originalR, originalP])
+          }
+          setBusy(false)
+          return
+        }
+        if (data.status === 'cancelled') {
           setBusy(false)
           return
         }
@@ -125,12 +129,16 @@ export default function App() {
     return () => {
       stop = true
     }
-  }, [jobId, mode, manualStep])
+  }, [jobId])
 
   function resetResult() {
     setBusy(true)
     setError('')
     setReport('')
+    setMappingReport(null)
+    setPreviewOriginal(false)
+    setOverlay(false)
+    setIndependentViews(false)
     setReactantXyz('')
     setProductXyz('')
     setJob(null)
@@ -152,11 +160,25 @@ export default function App() {
 
   async function onCloudSubmit(e: React.FormEvent) {
     e.preventDefault()
-    if (!reactant || !product) return
+    if (!canCloud || !reactant || !product) return
     const body = new FormData()
     body.append('reactant', reactant)
     body.append('product', product)
+    body.append('api_key', apiKey.trim())
     await postJob('/api/jobs', body)
+  }
+
+  function changePreparedInput(setFile: (value: File | null) => void, file: File | null) {
+    if (busy) return
+    setPreparedId(null)
+    setMappedReactant(null)
+    setMappedProduct(null)
+    setMappingJson(null)
+    if (isPrepJob) {
+      resetResult()
+      setBusy(false)
+    }
+    setFile(file)
   }
 
   async function onPrepSubmit(e: React.FormEvent) {
@@ -165,12 +187,16 @@ export default function App() {
     const body = new FormData()
     body.append('reactant', reactant)
     body.append('product', product)
+    setPreparedId(null)
+    setMappedReactant(null)
+    setMappedProduct(null)
+    setMappingJson(null)
     await postJob('/api/jobs/normalize', body)
   }
 
   async function onImportSubmit(e: React.FormEvent) {
     e.preventDefault()
-    if (!mappedReactant || !mappedProduct || !mappingJson) return
+    if (!canImport || !mappedReactant || !mappedProduct || !mappingJson) return
     const body = new FormData()
     body.append('reactant', mappedReactant)
     body.append('product', mappedProduct)
@@ -187,15 +213,15 @@ export default function App() {
   }
 
   async function downloadPrep() {
-    if (!jobId) return
+    if (!preparedId) return
     for (const name of ['reactant_norm.xyz', 'product_norm.xyz', 'prompt.txt'] as const) {
-      await downloadNamed(jobId, name)
+      await downloadNamed(preparedId, name)
       await new Promise((r) => setTimeout(r, 150))
     }
   }
 
   const statusLabel =
-    job?.status === 'done'
+    job?.status === 'cancelled' ? 'отменено' : job?.status === 'done'
       ? 'готово'
       : job?.status === 'failed'
         ? 'ошибка'
@@ -204,284 +230,288 @@ export default function App() {
           : job?.status ?? ''
 
   return (
-    <div className="mx-auto flex min-h-screen max-w-5xl flex-col gap-8 px-4 py-10">
-      <header className="space-y-2">
-        <p className="text-sm tracking-[0.18em] text-muted uppercase">NEB PREP</p>
-        <h1 className="font-serif text-4xl tracking-tight text-ink md:text-5xl">atoMapper</h1>
-        <p className="max-w-2xl text-muted">
-          Два режима: облачный mapping через polza.ai или ручная подготовка файлов для своего чата
-          GPT.
-        </p>
-        {llmInfo && <p className="font-mono text-xs text-muted">{llmInfo}</p>}
+    <>
+      <header className="topbar">
+        <div className="page-width topbar-inner">
+          <div className="brand"><Atom aria-hidden="true" />atoMapper</div>
+          <p>Инструмент для подготовки расчётов NEB</p>
+        </div>
       </header>
 
-      <div className="grid gap-2 sm:grid-cols-2">
-        <ModeCard
-          active={mode === 'cloud'}
-          title="Облако (polza.ai)"
-          text="API-ключ → GPT-класс модель сопоставляет атомы за пару минут."
-          onClick={() => {
-            setMode('cloud')
-            setError('')
-          }}
-        />
-        <ModeCard
-          active={mode === 'manual'}
-          title="Ручной режим"
-          text="Нормализация без mapping → скачать промпт и xyz → загрузить ответ модели."
-          onClick={() => {
-            setMode('manual')
-            setError('')
-          }}
-        />
-      </div>
+      <main className="page-width workspace">
+        <section className="hero" aria-labelledby="page-title">
+          <h1 id="page-title">Сопоставление атомов<br className="hero-break" /> и подготовка структур для NEB</h1>
+          <img className="hero-illustration" src={reactionProfile} alt="" width={680} height={248} />
+        </section>
 
-      {mode === 'cloud' && (
-        <form
-          onSubmit={onCloudSubmit}
-          className="grid gap-6 rounded-2xl border border-line bg-panel/90 p-6 shadow-sm md:grid-cols-2"
-        >
-          <Dropzone label="Реагент" file={reactant} onFile={setReactant} accept="xyz" />
-          <Dropzone label="Продукт" file={product} onFile={setProduct} accept="xyz" />
-          <button
-            type="submit"
-            disabled={!canCloud}
-            className="rounded-xl bg-accent px-4 py-3 font-semibold text-accent-ink disabled:opacity-40 md:col-span-2"
-          >
-            {busy ? 'Считаем…' : 'Сопоставить через polza.ai'}
-          </button>
-        </form>
-      )}
-
-      {mode === 'manual' && (
-        <section className="space-y-6 rounded-2xl border border-line bg-panel/90 p-6 shadow-sm">
-          <div className="flex flex-wrap gap-2">
-            <StepChip
-              active={manualStep === 'prep'}
-              label="1. Подготовка"
-              onClick={() => setManualStep('prep')}
+        <section className="workbench" aria-label="Подготовка структур">
+          <nav className="mode-grid" aria-label="Режим сопоставления">
+            <ModeCard
+              active={mode === 'cloud'}
+              title="Облако (polza.ai)"
+              text="Сопоставление атомов через API."
+              icon={Cloud}
+              onClick={() => {
+                setMode('cloud')
+                setError('')
+              }}
             />
-            <StepChip
-              active={manualStep === 'import'}
-              label="2. Импорт ответа"
-              onClick={() => setManualStep('import')}
+            <ModeCard
+              active={mode === 'manual'}
+              title="Ручной режим"
+              text="Подготовка и импорт файлов из GPT."
+              icon={Hand}
+              onClick={() => {
+                setMode('manual')
+                setError('')
+              }}
             />
-          </div>
+          </nav>
 
-          {manualStep === 'prep' ? (
-            <form onSubmit={onPrepSubmit} className="grid gap-6 md:grid-cols-2">
-              <p className="text-sm text-muted md:col-span-2">
-                Алгоритм только нормализует геометрии (центр + главные оси). Mapping не делается —
-                скачайте два `.xyz` и `prompt.txt`, отправьте в свой чат GPT.
-              </p>
-              <Dropzone label="Реагент" file={reactant} onFile={setReactant} accept="xyz" />
-              <Dropzone label="Продукт" file={product} onFile={setProduct} accept="xyz" />
-              <button
-                type="submit"
-                disabled={!canCloud}
-                className="rounded-xl bg-accent px-4 py-3 font-semibold text-accent-ink disabled:opacity-40 md:col-span-2"
-              >
-                {busy ? 'Готовим…' : 'Нормализовать и выдать промпт'}
-              </button>
+          {mode === 'cloud' ? (
+            <form key="cloud" onSubmit={onCloudSubmit} className="work-form cloud-form">
+              <div className="upload-grid">
+                <Dropzone label="Реагент" file={reactant} onFile={(file) => changePreparedInput(setReactant, file)} accept="xyz" />
+                <Dropzone label="Продукт" file={product} onFile={(file) => changePreparedInput(setProduct, file)} accept="xyz" />
+              </div>
+              <label className="key-field">
+                <span>Личный API-ключ Polza</span>
+                <span className="key-control">
+                  <KeyRound aria-hidden="true" />
+                  <input
+                    type="password"
+                    value={apiKey}
+                    onChange={(e) => setApiKey(e.target.value)}
+                    autoComplete="off"
+                    spellCheck={false}
+                    required
+                    className="key-input"
+                  />
+                </span>
+              </label>
+              <SubmitButton disabled={!canCloud} busy={busy} label="Сопоставить через polza.ai" busyLabel="Считаем…" icon={Cloud} />
             </form>
           ) : (
-            <form onSubmit={onImportSubmit} className="grid gap-6 md:grid-cols-2">
-              <p className="text-sm text-muted md:col-span-2">
-                Загрузите три файла ответа модели: `reactant_mapped.xyz`, `product_mapped.xyz` и
-                `mapping.json` — получите отчёт и 3D.
-              </p>
-              <Dropzone
-                label="reactant_mapped.xyz"
-                file={mappedReactant}
-                onFile={setMappedReactant}
-                accept="xyz"
-              />
-              <Dropzone
-                label="product_mapped.xyz"
-                file={mappedProduct}
-                onFile={setMappedProduct}
-                accept="xyz"
-              />
-              <div className="md:col-span-2">
-                <Dropzone
-                  label="mapping.json"
-                  file={mappingJson}
-                  onFile={setMappingJson}
-                  accept="json"
-                />
+            <>
+              <nav className="stepper" aria-label="Этапы ручного режима">
+                <StepChip active={manualStep === 'prep'} number={1} label="Подготовка" onClick={() => setManualStep('prep')} />
+                <span className="stepper-line" aria-hidden="true" />
+                <StepChip active={manualStep === 'import'} number={2} label="Импорт ответа" onClick={() => setManualStep('import')} />
+              </nav>
+
+              {manualStep === 'prep' ? (
+                <form key="prepare" onSubmit={onPrepSubmit} className="work-form">
+                  <p className="form-note">Загрузите исходную пару XYZ, чтобы скачать нормализованные структуры и промпт для GPT.</p>
+                  <div className="upload-grid">
+                    <Dropzone label="Реагент" file={reactant} onFile={(file) => changePreparedInput(setReactant, file)} accept="xyz" />
+                    <Dropzone label="Продукт" file={product} onFile={(file) => changePreparedInput(setProduct, file)} accept="xyz" />
+                  </div>
+                  <SubmitButton disabled={!canUploadPair} busy={busy} label="Нормализовать и выдать промпт" busyLabel="Готовим…" icon={Atom} />
+                </form>
+              ) : (
+                <form key="import" onSubmit={onImportSubmit} className="work-form">
+                  <p className="form-note">Загрузите три файла, которые вернул GPT. atoMapper проверит соответствие атомов и совместит структуры.</p>
+                  <div className="upload-grid upload-grid-import">
+                    <Dropzone label="Структура реагента из GPT" file={mappedReactant} onFile={setMappedReactant} accept="xyz" />
+                    <Dropzone label="Переставленная структура продукта из GPT" file={mappedProduct} onFile={setMappedProduct} accept="xyz" />
+                    <Dropzone label="Соответствие атомов из GPT" file={mappingJson} onFile={setMappingJson} accept="json" />
+                  </div>
+                  <SubmitButton disabled={!canImport} busy={busy} label="Построить отчёт и 3D" busyLabel="Собираем отчёт…" icon={Box} />
+                </form>
+              )}
+            </>
+          )}
+        </section>
+
+        {(job || error) && (
+          <section className="surface space-y-4">
+            <div className="section-heading">
+              <h2 className="section-title">Статус задачи</h2>
+              {job && <span className="job-state" role="status" data-state={job.status}>{statusLabel}</span>}
+            </div>
+            {job && <p className="break-all font-mono text-xs text-muted">{job.job_id}</p>}
+            {job?.status === 'running' && jobId && (
+              <button type="button" className="action"
+                onClick={async () => {
+                  try {
+                    const response = await fetch('/api/jobs/' + jobId + '/cancel', { method: 'POST' })
+                    if (!response.ok && response.status !== 409) throw new Error(await response.text())
+                  } catch (e) {
+                    setError(e instanceof Error ? e.message : String(e))
+                  }
+                }}>
+                Отменить
+              </button>
+            )}
+            {error && <p className="text-sm text-danger">{error}</p>}
+            {done && !isPrepJob && mode === 'cloud' && (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={downloadCloud}
+                  className="action action-primary"
+                >
+                  Скачать готовые файлы
+                </button>
+                {CLOUD_FILES.filter((n) => n === 'mapping.json' || n === 'report.md').map((name) => (
+                  <a
+                    key={name}
+                    className="action"
+                    href={`/api/jobs/${jobId}/files/${name}`}
+                    download
+                  >
+                    {name}
+                  </a>
+                ))}
               </div>
-              <button
-                type="submit"
-                disabled={!canImport}
-                className="rounded-xl bg-accent px-4 py-3 font-semibold text-accent-ink disabled:opacity-40 md:col-span-2"
-              >
-                {busy ? 'Собираем отчёт…' : 'Построить отчёт и 3D'}
-              </button>
-            </form>
-          )}
-        </section>
-      )}
+            )}
+            {preparedId && mode === 'manual' && manualStep === 'prep' && (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={downloadPrep}
+                  className="action action-primary"
+                >
+                  Скачать структуры и промпт
+                </button>
+                {PREP_FILES.map((name) => (
+                  <a
+                    key={name}
+                    className="action"
+                    href={`/api/jobs/${preparedId}/files/${name}`}
+                    download
+                  >
+                    {name}
+                  </a>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => setManualStep('import')}
+                  className="action"
+                >
+                  Импортировать ответ →
+                </button>
+              </div>
+            )}
+            {done && !isPrepJob && mode === 'manual' && (
+              <div className="flex flex-wrap items-center gap-2">
+                {CLOUD_FILES.map((name) => (
+                  <a
+                    key={name}
+                    className="action"
+                    href={`/api/jobs/${jobId}/files/${name}`}
+                    download
+                  >
+                    {name}
+                  </a>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
 
-      {(job || error) && (
-        <section className="space-y-3 rounded-2xl border border-line bg-panel/90 p-6">
-          <h2 className="text-xl font-semibold">Статус</h2>
-          {job && (
-            <p className="font-mono text-sm text-muted">
-              {job.job_id} · {statusLabel}
-              {job.step ? ` · ${job.step}` : ''}
-              {job.kind ? ` · ${job.kind}` : ''}
+        {showMappedView && (
+          <section className="surface space-y-5">
+            <div className="section-heading">
+              <h2 className="section-title">Согласованные структуры</h2>
+              <div className="view-options" aria-label="Настройки 3D">
+                <label>
+                  <input type="checkbox" checked={previewOriginal} onChange={(e) => setPreviewOriginal(e.target.checked)} />
+                  Исходные координаты
+                </label>
+                <label>
+                  <input type="checkbox" checked={overlay} onChange={(e) => setOverlay(e.target.checked)} />
+                  Наложение продукта
+                </label>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={independentViews && !overlay}
+                    disabled={overlay}
+                    onChange={(e) => setIndependentViews(e.target.checked)}
+                  />
+                  Раздельный просмотр
+                </label>
+              </div>
+            </div>
+            <MoleculePair
+              reactant={previewOriginal ? originals[0] : reactantXyz}
+              product={previewOriginal ? originals[1] : productXyz}
+              overlay={overlay}
+              independent={independentViews}
+            />
+          </section>
+        )}
+
+        {report && !isPrepJob && (
+          <ReportView
+            report={report}
+            mapping={mappingReport}
+            onSelect={(index) => {
+              if (jobId && !busy) void postJob('/api/jobs/' + jobId + '/candidates/' + index, new FormData())
+            }}
+          />
+        )}
+        {report && isPrepJob && (
+          <section className="surface">
+            <h2 className="section-title">Подготовка</h2>
+            <p className="mt-2 text-sm text-muted">
+              Файлы нормализованы. Скачайте их вместе с промптом и отправьте в свой чат.
             </p>
-          )}
-          {error && <p className="text-sm text-red-700">{error}</p>}
-          {done && mode === 'cloud' && (
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={downloadCloud}
-                className="rounded-xl bg-accent px-4 py-3 text-sm font-semibold text-accent-ink"
-              >
-                Скачать готовые файлы
-              </button>
-              {CLOUD_FILES.filter((n) => n === 'mapping.json' || n === 'report.md').map((name) => (
-                <a
-                  key={name}
-                  className="rounded-lg border border-line bg-white px-3 py-2 text-sm hover:bg-accent-soft"
-                  href={`/api/jobs/${jobId}/files/${name}`}
-                  download
-                >
-                  {name}
-                </a>
-              ))}
-            </div>
-          )}
-          {done && mode === 'manual' && manualStep === 'prep' && (
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={downloadPrep}
-                className="rounded-xl bg-accent px-4 py-3 text-sm font-semibold text-accent-ink"
-              >
-                Скачать norm xyz + prompt
-              </button>
-              {PREP_FILES.map((name) => (
-                <a
-                  key={name}
-                  className="rounded-lg border border-line bg-white px-3 py-2 text-sm hover:bg-accent-soft"
-                  href={`/api/jobs/${jobId}/files/${name}`}
-                  download
-                >
-                  {name}
-                </a>
-              ))}
-              <button
-                type="button"
-                onClick={() => setManualStep('import')}
-                className="rounded-lg border border-line bg-white px-3 py-2 text-sm hover:bg-accent-soft"
-              >
-                Перейти к импорту ответа →
-              </button>
-            </div>
-          )}
-          {done && mode === 'manual' && manualStep === 'import' && (
-            <div className="flex flex-wrap items-center gap-2">
-              {CLOUD_FILES.map((name) => (
-                <a
-                  key={name}
-                  className="rounded-lg border border-line bg-white px-3 py-2 text-sm hover:bg-accent-soft"
-                  href={`/api/jobs/${jobId}/files/${name}`}
-                  download
-                >
-                  {name}
-                </a>
-              ))}
-            </div>
-          )}
-        </section>
-      )}
-
-      {showMappedView && (
-        <section className="space-y-4 rounded-2xl border border-line bg-panel/90 p-6">
-          <h2 className="text-xl font-semibold">Согласованные структуры</h2>
-          <div className="grid min-w-0 gap-6 md:grid-cols-2">
-            {reactantXyz ? (
-              <MoleculeViewer title="Реагент (согласованный)" xyz={reactantXyz} />
-            ) : (
-              <p className="text-sm text-muted">Файл реагента недоступен</p>
-            )}
-            {productXyz ? (
-              <MoleculeViewer title="Продукт (согласованный)" xyz={productXyz} />
-            ) : (
-              <p className="text-sm text-muted">Файл продукта недоступен</p>
-            )}
-          </div>
-        </section>
-      )}
-
-      {report && !isPrepJob && <ReportView report={report} />}
-      {report && isPrepJob && (
-        <section className="rounded-2xl border border-line bg-panel/90 p-6">
-          <h2 className="text-xl font-semibold">Подготовка</h2>
-          <p className="mt-2 text-sm text-muted">
-            Файлы нормализованы. Скачайте их вместе с промптом и отправьте в свой чат.
-          </p>
-          <pre className="mt-4 overflow-auto rounded-xl bg-white/80 p-4 font-mono text-xs whitespace-pre-wrap">
-            {report}
-          </pre>
-        </section>
-      )}
-    </div>
+            <pre className="mt-4 technical-log">
+              {report}
+            </pre>
+          </section>
+        )}
+      </main>
+    </>
   )
 }
 
-function ModeCard({
-  active,
-  title,
-  text,
-  onClick,
-}: {
+function ModeCard({ active, title, text, icon: Icon, onClick }: {
   active: boolean
   title: string
   text: string
+  icon: typeof Cloud
   onClick: () => void
 }) {
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={[
-        'rounded-2xl border px-5 py-4 text-left transition',
-        active
-          ? 'border-accent bg-accent-soft shadow-sm'
-          : 'border-line bg-panel/80 hover:border-accent',
-      ].join(' ')}
-    >
-      <div className="text-base font-semibold">{title}</div>
-      <p className="mt-1 text-sm text-muted">{text}</p>
+    <button type="button" onClick={onClick} aria-pressed={active} className="mode-card">
+      <span className="mode-icon"><Icon aria-hidden="true" /></span>
+      <span className="mode-copy">
+        <span className="mode-title">{title}</span>
+        <span className="mode-description">{text}</span>
+      </span>
     </button>
   )
 }
 
-function StepChip({
-  active,
-  label,
-  onClick,
-}: {
+function StepChip({ active, number, label, onClick }: {
   active: boolean
+  number: number
   label: string
   onClick: () => void
 }) {
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={[
-        'rounded-full px-4 py-2 text-sm font-medium transition',
-        active
-          ? 'bg-accent text-accent-ink'
-          : 'border border-line bg-white text-muted hover:border-accent',
-      ].join(' ')}
-    >
-      {label}
+    <button type="button" onClick={onClick} aria-current={active ? 'step' : undefined} className="step-chip">
+      <span className="step-number">{number}</span>
+      <span>{label}</span>
+    </button>
+  )
+}
+
+function SubmitButton({ disabled, busy, label, busyLabel, icon: Icon }: {
+  disabled: boolean
+  busy: boolean
+  label: string
+  busyLabel: string
+  icon: typeof Box
+}) {
+  return (
+    <button type="submit" className="action action-primary submit-action" disabled={disabled} aria-busy={busy}>
+      {busy ? <LoaderCircle className="submit-spinner" aria-hidden="true" /> : <Icon aria-hidden="true" />}
+      <span>{busy ? busyLabel : label}</span>
+      <ArrowRight className="submit-arrow" aria-hidden="true" />
     </button>
   )
 }
@@ -501,17 +531,14 @@ function Dropzone({
   const ext = accept === 'json' ? /\.json$/i : /\.xyz$/i
   const acceptAttr =
     accept === 'json' ? '.json,application/json,text/plain' : '.xyz,chemical/x-xyz,text/plain'
-  const hint =
-    accept === 'json'
-      ? 'Перетащите .json сюда или нажмите, чтобы выбрать'
-      : 'Перетащите .xyz сюда или нажмите, чтобы выбрать'
+  const hint = 'Перетащите файл или нажмите, чтобы выбрать'
+  const Icon = file ? FileCheck2 : UploadCloud
 
   return (
     <label
-      className={[
-        'flex min-h-36 cursor-pointer flex-col items-start justify-center gap-2 rounded-xl border border-dashed px-4 py-6 text-left transition',
-        dragOver ? 'border-accent bg-accent-soft' : 'border-line bg-white/80 hover:border-accent',
-      ].join(' ')}
+      className="dropzone"
+      data-dragging={dragOver}
+      data-filled={!!file}
       onDragEnter={(e) => {
         e.preventDefault()
         e.stopPropagation()
@@ -534,11 +561,13 @@ function Dropzone({
         onFile(pickFile(e.dataTransfer.files, ext))
       }}
     >
-      <span className="text-sm font-semibold">{label}</span>
-      <span className="text-sm text-muted">{file ? file.name : hint}</span>
+      <span className="dropzone-label">{label}</span>
+      <Icon className="dropzone-icon" aria-hidden="true" />
+      <span className="dropzone-hint">{file ? file.name : hint}</span>
       <input
-        className="hidden"
+        className="sr-only"
         type="file"
+        aria-label={label}
         accept={acceptAttr}
         onChange={(e) => onFile(pickFile(e.target.files, ext))}
       />

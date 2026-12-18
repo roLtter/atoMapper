@@ -15,10 +15,12 @@ _VALID = set(
 
 def parse_xyz(source: str | Path | bytes, *, charge: int = 0, multiplicity: int = 1) -> Molecule:
     if isinstance(source, bytes):
-        text = source.decode("utf-8")
+        text = source.decode("utf-8-sig")
+    elif isinstance(source, str) and ("\n" in source or "\r" in source):
+        text = source.lstrip("\ufeff")
     else:
         path = Path(source)
-        text = path.read_text(encoding="utf-8") if path.exists() or isinstance(source, Path) else str(source)
+        text = path.read_text(encoding="utf-8-sig") if path.exists() or isinstance(source, Path) else str(source)
 
     raw = text.splitlines()
     if len(raw) < 3:
@@ -29,7 +31,11 @@ def parse_xyz(source: str | Path | bytes, *, charge: int = 0, multiplicity: int 
     except ValueError as exc:
         raise ValueError("first line must be atom count") from exc
 
+    if not 1 <= n <= 100:
+        raise ValueError("atom count must be between 1 and 100")
     body = raw[2 : 2 + n]
+    if any(line.strip() for line in raw[2 + n:]):
+        raise ValueError("unexpected lines after XYZ atom block")
     if len(body) < n:
         raise ValueError(f"expected {n} atom lines, got {len(body)}")
 
@@ -64,7 +70,7 @@ def parse_xyz(source: str | Path | bytes, *, charge: int = 0, multiplicity: int 
 def write_xyz(mol: Molecule, comment: str = "") -> str:
     lines = [str(mol.n_atoms), comment]
     for sym, (x, y, z) in zip(mol.symbols, mol.coords, strict=True):
-        lines.append(f"{sym:2s} {x:14.8f} {y:14.8f} {z:14.8f}")
+        lines.append(f"{sym:2s} {x:19.12f} {y:19.12f} {z:19.12f}")
     return "\n".join(lines) + "\n"
 
 

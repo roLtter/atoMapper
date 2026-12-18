@@ -1,5 +1,90 @@
 import { useMemo, useState } from 'react'
 
+type Metrics = {
+  mapping: number[]
+  alignment: { rmsd_heavy: number | null; rmsd_all: number; rmsd_H: number | null }
+  broken_bonds: [number, number][]
+  formed_bonds: [number, number][]
+}
+
+export type MappingReport = Metrics & {
+  raw_metrics: Metrics
+  validation_status: string
+  ambiguous: boolean
+  search_truncated: boolean
+  warnings: string[]
+  candidates: Metrics[]
+}
+
+const statusLabel: Record<string, string> = {
+  valid: 'Базовые проверки пройдены',
+  alternative_selected: 'Выбран альтернативный вариант',
+  ambiguous: 'Неоднозначное соответствие',
+  review_required: 'Требуется проверка',
+}
+
+function Comparison({ mapping, onSelect }: { mapping: MappingReport; onSelect: (index: number) => void }) {
+  const format = (value: number | null) => value === null ? '—' : value.toFixed(4)
+  const changes = mapping.mapping.filter((j, i) => j !== mapping.raw_metrics.mapping[i]).length
+  return (
+    <div className="report-comparison">
+      <div className="section-heading">
+        <h3>Сравнение соответствий</h3>
+        <p className="text-sm text-muted">Изменено {changes} из {mapping.mapping.length} соответствий</p>
+      </div>
+      {(mapping.ambiguous || mapping.search_truncated) && (
+        <p className="report-notice">
+          {mapping.ambiguous && 'Есть геометрически близкие соответствия. '}
+          {mapping.search_truncated && 'Достигнут предел поиска.'}
+        </p>
+      )}
+      <div className="comparison-table">
+        <table>
+          <thead><tr><th>Вариант</th><th>RMSD тяжёлых, Å</th><th>RMSD всех, Å</th><th>Разрыв / образование</th></tr></thead>
+          <tbody>
+            {[
+              { label: 'Предложение модели', metrics: mapping.raw_metrics },
+              { label: 'Выбранный вариант', metrics: mapping },
+            ].map(({ label, metrics }) => (
+              <tr key={label}>
+                <th scope="row">{label}</th>
+                <td>{format(metrics.alignment.rmsd_heavy)}</td>
+                <td>{format(metrics.alignment.rmsd_all)}</td>
+                <td>{metrics.broken_bonds.length} / {metrics.formed_bonds.length}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {mapping.candidates.length > 0 && (
+        <details className="report-disclosure" open>
+          <summary>Проверенные варианты в порядке предпочтения</summary>
+          <ol className="candidate-list">
+            {mapping.candidates.map((candidate, i) => {
+              const selected = candidate.mapping.every((j, k) => mapping.mapping[k] === j)
+              return (
+                <li key={candidate.mapping.join(',')} data-selected={selected}>
+                  <div className="candidate-heading">
+                    <strong>Вариант {i + 1}</strong>
+                    <button type="button" disabled={selected} className="action action-small" onClick={() => onSelect(i)}>
+                      {selected ? 'Выбран' : 'Выбрать'}
+                    </button>
+                  </div>
+                  <span className="candidate-metrics">
+                    RMSD, Å · тяжёлые {format(candidate.alignment.rmsd_heavy)} · H {format(candidate.alignment.rmsd_H)} ·
+                    общий {format(candidate.alignment.rmsd_all)} · связи {candidate.broken_bonds.length} / {candidate.formed_bonds.length}
+                  </span>
+                  <code>{candidate.mapping.join(', ')}</code>
+                </li>
+              )
+            })}
+          </ol>
+        </details>
+      )}
+    </div>
+  )
+}
+
 type Section = {
   key: string
   title: string
@@ -7,13 +92,9 @@ type Section = {
 }
 
 type Summary = {
-  mapping: string | null
   rmsd: string | null
   broken: string | null
   formed: string | null
-  method: string | null
-  accepted: string | null
-  formula: string | null
   nAtoms: string | null
 }
 
@@ -47,22 +128,11 @@ function extractSummary(sections: Section[]): Summary {
     return null
   }
   return {
-    mapping: find(/chosen mapping:\s*(.+)/i),
     rmsd: find(/rmsd=([0-9.]+)/i),
     broken: find(/broken=(\[[^\]]*\])/i),
     formed: find(/formed=(\[[^\]]*\])/i),
-    method: find(/method:\s*(.+)/i),
-    accepted: find(/verifier:\s*(.+)/i),
-    formula: find(/formula:\s*(\{.+?\})/i),
     nAtoms: find(/reactant atoms:\s*(\d+)/i),
   }
-}
-
-const SECTION_HINT: Record<string, string> = {
-  parse: 'Состав и число атомов. Формулы реагента и продукта должны совпасть.',
-  bonds: 'Сколько связей нашли по геометрии до сопоставления.',
-  normalize: 'Как подготовили позы для модели (на выход NEB это не влияет).',
-  selection: 'Как выбрали соответствие атомов: модель / ручной импорт, проверки и метрики.',
 }
 
 const SECTION_TITLE: Record<string, string> = {
@@ -70,27 +140,25 @@ const SECTION_TITLE: Record<string, string> = {
   bonds: 'Связи',
   normalize: 'Нормализация',
   selection: 'Выбор соответствия',
+  geometry: 'Геометрия',
 }
 
 function SectionCard({ section }: { section: Section }) {
-  const hint = SECTION_HINT[section.key]
-  const title = SECTION_TITLE[section.key] ?? section.title
   return (
-    <article className="rounded-xl border border-line bg-white/80 p-4">
-      <h3 className="text-sm font-semibold tracking-wide text-accent uppercase">{title}</h3>
-      {hint && <p className="mt-1 text-xs text-muted">{hint}</p>}
-      <ul className="mt-3 space-y-1.5 text-sm leading-relaxed text-ink">
-        {section.lines.map((line, i) => (
-          <li key={`${section.key}-${i}`} className="font-mono text-[13px] break-all">
-            {line}
-          </li>
-        ))}
+    <details className="report-disclosure">
+      <summary>{SECTION_TITLE[section.key] ?? section.title}</summary>
+      <ul className="technical-log">
+        {section.lines.map((line, i) => <li key={i}>{line}</li>)}
       </ul>
-    </article>
+    </details>
   )
 }
 
-export function ReportView({ report }: { report: string }) {
+export function ReportView({ report, mapping, onSelect }: {
+  report: string
+  mapping: MappingReport | null
+  onSelect: (index: number) => void
+}) {
   const [copied, setCopied] = useState(false)
   const sections = useMemo(() => parseSections(report), [report])
   const summary = useMemo(() => extractSummary(sections), [sections])
@@ -102,75 +170,37 @@ export function ReportView({ report }: { report: string }) {
   }
 
   return (
-    <section className="space-y-4 rounded-2xl border border-line bg-panel p-6">
-      <div className="flex flex-wrap items-end justify-between gap-3">
+    <section className="surface mapping-report">
+      <header className="section-heading">
         <div>
-          <h2 className="text-xl font-semibold tracking-tight">Отчёт маппинга</h2>
-          <p className="text-sm text-muted">Кратко для проверки, ниже разбор по шагам</p>
+          <h2 className="section-title">Отчёт сопоставления</h2>
+          {mapping && <p className="report-status" data-status={mapping.validation_status}>{statusLabel[mapping.validation_status]}</p>}
         </div>
-        <button
-          type="button"
-          onClick={copyRaw}
-          className="rounded-lg border border-line bg-white px-3 py-2 text-sm font-medium hover:bg-accent-soft"
-        >
-          {copied ? 'Скопировано' : 'Копировать сырой отчёт'}
+        <button type="button" onClick={copyRaw} className="action">
+          {copied ? 'Скопировано' : 'Копировать отчёт'}
         </button>
-      </div>
+      </header>
 
-      <div className="grid gap-3 rounded-xl border border-accent/25 bg-accent-soft/60 p-4 sm:grid-cols-2">
-        <SummaryItem label="Атомы" value={summary.nAtoms ? `${summary.nAtoms}` : '—'} />
-        <SummaryItem label="Формула" value={summary.formula ?? '—'} mono />
-        <SummaryItem label="RMSD" value={summary.rmsd ?? '—'} mono emphasize />
-        <SummaryItem label="Источник" value={summary.accepted ?? summary.method ?? '—'} />
-        <SummaryItem
-          label="Соответствие атомов"
-          value={summary.mapping ?? '—'}
-          mono
-          className="sm:col-span-2"
-        />
-        <SummaryItem label="Разорванные связи" value={summary.broken ?? '[]'} mono warn />
-        <SummaryItem label="Образованные связи" value={summary.formed ?? '[]'} mono warn />
-      </div>
+      <dl className="report-stats">
+        <SummaryItem label="Атомы" value={summary.nAtoms ?? '—'} />
+        <SummaryItem label="RMSD, Å" value={mapping?.alignment.rmsd_all.toFixed(4) ?? summary.rmsd ?? '—'} />
+        <SummaryItem label="Разорванные связи" value={summary.broken === '[]' || !summary.broken ? 'Нет' : summary.broken} />
+        <SummaryItem label="Образованные связи" value={summary.formed === '[]' || !summary.formed ? 'Нет' : summary.formed} />
+      </dl>
 
-      <div className="grid gap-3 md:grid-cols-2">
-        {sections.map((s) => (
-          <SectionCard key={s.key} section={s} />
-        ))}
+      {mapping && <Comparison mapping={mapping} onSelect={onSelect} />}
+      <div className="report-details">
+        {sections.map((section) => <SectionCard key={section.key} section={section} />)}
       </div>
     </section>
   )
 }
 
-function SummaryItem({
-  label,
-  value,
-  mono,
-  emphasize,
-  warn,
-  className = '',
-}: {
-  label: string
-  value: string
-  mono?: boolean
-  emphasize?: boolean
-  warn?: boolean
-  className?: string
-}) {
+function SummaryItem({ label, value }: { label: string; value: string }) {
   return (
-    <div className={className}>
-      <p className="text-xs font-semibold tracking-wide text-muted uppercase">{label}</p>
-      <p
-        className={[
-          'mt-1 text-sm break-all',
-          mono ? 'font-mono' : 'font-medium',
-          emphasize ? 'text-lg text-ok' : '',
-          warn ? 'text-warn' : 'text-ink',
-        ]
-          .filter(Boolean)
-          .join(' ')}
-      >
-        {value}
-      </p>
+    <div>
+      <dt>{label}</dt>
+      <dd>{value}</dd>
     </div>
   )
 }

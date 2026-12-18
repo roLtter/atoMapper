@@ -21,7 +21,7 @@ _COVALENT = {
 }
 
 def _radius(sym: str) -> float:
-    return _COVALENT.get(sym, 0.8)
+    return _COVALENT.get(sym) or Chem.GetPeriodicTable().GetRcovalent(sym)
 
 def bonds_from_radii(mol: Molecule, tol: float = 0.40) -> set[tuple[int, int]]:
     bonds: set[tuple[int, int]] = set()
@@ -30,10 +30,9 @@ def bonds_from_radii(mol: Molecule, tol: float = 0.40) -> set[tuple[int, int]]:
     for i in range(n):
         for j in range(i + 1, n):
             si, sj = mol.symbols[i], mol.symbols[j]
-            if {si, sj} <= {"H", "F", "Cl", "Br", "I"} and "H" in {si, sj}:
-                continue
-            cutoff = _radius(si) + _radius(sj) + tol + 1e-6
-            if float(((coords[i] - coords[j]) ** 2).sum()) ** 0.5 <= cutoff:
+            radii_sum = _radius(si) + _radius(sj)
+            distance = float(((coords[i] - coords[j]) ** 2).sum()) ** 0.5
+            if 0.55 * radii_sum <= distance <= radii_sum + tol + 1e-6:
                 bonds.add((i, j))
     return bonds
 
@@ -59,22 +58,30 @@ def bonds_from_rdkit(mol: Molecule) -> set[tuple[int, int]] | None:
         return None
     return bonds
 
-def _has_spurious_h_halogen(mol: Molecule, bonds: set[tuple[int, int]]) -> bool:
-    hal = {"F", "Cl", "Br", "I"}
-    for a, b in bonds:
-        sa, sb = mol.symbols[a], mol.symbols[b]
-        if (sa == "H" and sb in hal) or (sb == "H" and sa in hal):
-            return True
-    return False
-
 def assign_bonds(mol: Molecule, *, force: bool = False) -> Molecule:
     out = mol.copy()
     if out.bonds and not force:
         return out
     radii = bonds_from_radii(out)
     rdkit = bonds_from_rdkit(out)
-    if rdkit is None or _has_spurious_h_halogen(out, rdkit):
+    if rdkit is None:
+        out.bond_method = "covalent_radii"
         out.bonds = radii
     else:
+        out.bond_method = "RDKit"
         out.bonds = rdkit
+    if rdkit is not None and rdkit != radii:
+        out.bond_warnings.append(f"RDKit/radii disagree on {sorted(rdkit ^ radii)}")
+    for i in range(out.n_atoms):
+        for j in range(i + 1, out.n_atoms):
+            radii_sum = _radius(out.symbols[i]) + _radius(out.symbols[j])
+            length = float(((out.coords[i] - out.coords[j]) ** 2).sum() ** 0.5)
+            if length < 0.6 * radii_sum:
+                out.bond_warnings.append(f"Very short endpoint contact {i}-{j}: {length:.3f} A")
+            elif abs(length - radii_sum - 0.4) <= 0.05:
+                out.bond_warnings.append(f"Near radii bond cutoff: {i}-{j}")
+    for i, element in enumerate(out.symbols):
+        typical = {"H": 1, "C": 4, "N": 4, "O": 3, "F": 1}.get(element)
+        if typical and sum(i in pair for pair in out.bonds) > typical:
+            out.bond_warnings.append(f"Unusual connectivity for {element} at {i}")
     return out

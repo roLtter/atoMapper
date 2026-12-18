@@ -3,6 +3,7 @@ package api
 import (
 	"io"
 	"net/http"
+	"strconv"
 
 	"github.com/gin-gonic/gin"
 	"github.com/mitrichev/atomapper/backend/internal/jobs"
@@ -15,12 +16,7 @@ func NewRouter(svc *jobs.Service) *gin.Engine {
 	})
 
 	r.GET("/api/llm", func(c *gin.Context) {
-		info, err := svc.LLMStatus()
-		if err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
-			return
-		}
-		c.JSON(http.StatusOK, info)
+		c.JSON(http.StatusOK, gin.H{"api_key_required": true})
 	})
 
 	r.POST("/api/jobs", func(c *gin.Context) {
@@ -28,7 +24,7 @@ func NewRouter(svc *jobs.Service) *gin.Engine {
 		if !ok {
 			return
 		}
-		job, err := svc.CreateMapJob(reactant, product, model)
+		job, err := svc.CreateMapJob(reactant, product, model, c.PostForm("api_key"))
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
@@ -50,14 +46,13 @@ func NewRouter(svc *jobs.Service) *gin.Engine {
 	})
 
 	r.POST("/api/jobs/from-mapping", func(c *gin.Context) {
-		reactantFile, err := c.FormFile("reactant")
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "reactant required"})
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 7_000_000)
+		reactant, product, _, ok := readXYZPair(c)
+		if !ok {
 			return
 		}
-		productFile, err := c.FormFile("product")
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "product required"})
+		if len(c.Request.MultipartForm.Value) != 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "upload only mapping.json, reactant_mapped.xyz and product_mapped.xyz"})
 			return
 		}
 		mappingFile, err := c.FormFile("mapping")
@@ -65,29 +60,40 @@ func NewRouter(svc *jobs.Service) *gin.Engine {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "mapping required"})
 			return
 		}
-		rf, err := reactantFile.Open()
+		file, err := mappingFile.Open()
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		defer rf.Close()
-		pf, err := productFile.Open()
+		defer file.Close()
+		mapping, err := io.ReadAll(file)
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		defer pf.Close()
-		mf, err := mappingFile.Open()
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		defer mf.Close()
-		reactant, _ := io.ReadAll(rf)
-		product, _ := io.ReadAll(pf)
-		mapping, _ := io.ReadAll(mf)
-
 		job, err := svc.CreateFromMappingJob(reactant, product, mapping)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusAccepted, gin.H{"job_id": job.ID})
+	})
+
+	r.POST("/api/jobs/:id/cancel", func(c *gin.Context) {
+		if err := svc.CancelJob(c.Param("id")); err != nil {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			return
+		}
+		c.Status(http.StatusAccepted)
+	})
+
+	r.POST("/api/jobs/:id/candidates/:index", func(c *gin.Context) {
+		index, err := strconv.Atoi(c.Param("index"))
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid candidate index"})
+			return
+		}
+		job, err := svc.SelectCandidate(c.Param("id"), index)
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return

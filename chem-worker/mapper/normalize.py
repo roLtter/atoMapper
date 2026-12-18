@@ -10,24 +10,17 @@ def orient_principal_axes(coords: np.ndarray) -> np.ndarray:
     X = coords - coords.mean(axis=0)
     if len(X) < 2:
         return X
-    _u, _s, vt = np.linalg.svd(X, full_matrices=False)
-    Y = X @ vt.T
-    for ax in range(min(3, Y.shape[1])):
-        if float(np.abs(Y[:, ax]).sum()) < 1e-12:
-            continue
-        if float(Y[:, ax].sum()) < 0.0:
-            Y[:, ax] *= -1.0
-    if Y.shape[1] == 3:
-        R = vt.T.copy()
-        for ax in range(3):
-            if float(np.abs((X @ R)[:, ax]).sum()) < 1e-12:
-                continue
-            if float((X @ R)[:, ax].sum()) < 0.0:
-                R[:, ax] *= -1.0
-        if np.linalg.det(R) < 0.0:
-            R[:, -1] *= -1.0
-        Y = X @ R
-    return Y
+    _, _, vt = np.linalg.svd(X, full_matrices=True)
+    axes = vt.T.copy()
+    projected = X @ axes
+    for axis in range(3):
+        anchor = np.argmax(np.abs(projected[:, axis]))
+        if projected[anchor, axis] < 0:
+            axes[:, axis] *= -1
+    if np.linalg.det(axes) < 0:
+        axes[:, -1] *= -1
+    return X @ axes
+
 
 def normalize_molecule(mol: Molecule) -> Molecule:
     out = mol.copy()

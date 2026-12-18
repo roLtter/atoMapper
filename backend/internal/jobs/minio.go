@@ -38,12 +38,12 @@ func newObjectStore(cfg Config) (*objectStore, error) {
 	return &objectStore{client: client, bucket: cfg.MinioBucket}, nil
 }
 
-func (o *objectStore) putFile(jobID, name, path string) error {
+func (o *objectStore) putFile(ctx context.Context, jobID, name, path string) error {
 	if o == nil {
 		return nil
 	}
 	_, err := o.client.FPutObject(
-		context.Background(),
+		ctx,
 		o.bucket,
 		fmt.Sprintf("%s/%s", jobID, name),
 		path,

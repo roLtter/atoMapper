@@ -1,8 +1,10 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 
 type Props = {
   title: string
   xyz: string
+  overlayXyz?: string
+  onReady?: (viewer: ViewerApi | null) => void
 }
 
 type AtomInfo = {
@@ -23,6 +25,9 @@ type ViewerApi = {
   render: () => void
   resize: () => void
   clear?: () => void
+  getView: () => number[]
+  setView: (view: number[], noLink?: boolean) => void
+  setViewChangeCallback: (callback: ((view: number[]) => void) | null) => void
   getCanvas?: () => HTMLCanvasElement | null
 }
 
@@ -40,18 +45,16 @@ function parseAtoms(xyz: string): AtomInfo[] {
   return atoms
 }
 
-export function MoleculeViewer({ title, xyz }: Props) {
+function MoleculeViewer({ title, xyz, overlayXyz, onReady }: Props) {
   const hostRef = useRef<HTMLDivElement>(null)
   const viewerRef = useRef<ViewerApi | null>(null)
   const viewerId = useId().replace(/:/g, '')
   const [selected, setSelected] = useState<AtomInfo | null>(null)
 
   useEffect(() => {
-    if (!hostRef.current || !xyz) return
-    let cancelled = false
-    let viewer: ViewerApi | null = null
-    let canvas: HTMLCanvasElement | null = null
-    let onWheel: ((ev: WheelEvent) => void) | null = null
+    const el = hostRef.current
+    if (!el || !xyz) return
+    const lifecycle = new AbortController()
     const atomMeta = parseAtoms(xyz)
 
     setSelected(null)
@@ -62,94 +65,89 @@ export function MoleculeViewer({ title, xyz }: Props) {
         createViewer?: (el: HTMLElement, opts: object) => ViewerApi
       }
       const $3Dmol = mod.default ?? mod
-      if (cancelled || !hostRef.current || !$3Dmol.createViewer) return
+      if (lifecycle.signal.aborted || !$3Dmol.createViewer) return
 
-      hostRef.current.innerHTML = ''
-      const el = hostRef.current
-
-      viewer = $3Dmol.createViewer(el, {
-        backgroundColor: '#f8fafc',
+      el.innerHTML = ''
+      const viewer = $3Dmol.createViewer(el, {
+        backgroundColor: '#f5f5ff',
         id: viewerId,
       })
       viewerRef.current = viewer
       viewer.addModel(xyz, 'xyz')
-      viewer.setStyle({}, DEFAULT_STYLE)
-      viewer.setClickable({}, true, (atom) => {
+      viewer.setStyle({ model: 0 }, DEFAULT_STYLE)
+      if (overlayXyz) {
+        viewer.addModel(overlayXyz, 'xyz')
+        viewer.setStyle({ model: 1 }, { stick: { radius: 0.1 }, sphere: { scale: 0.2 }, color: '#5947db' })
+      }
+      viewer.setClickable({ model: 0 }, true, (atom) => {
         const i = typeof atom.index === 'number' ? atom.index : (atom.serial ?? 1) - 1
         const meta = atomMeta[i] ?? {
           index: i + 1,
           elem: atom.elem ?? '?',
         }
         setSelected(meta)
-        viewer?.setStyle({}, DEFAULT_STYLE)
+        viewer?.setStyle({ model: 0 }, DEFAULT_STYLE)
         viewer?.setStyle(
-          { index: i },
-          { stick: { radius: 0.16 }, sphere: { scale: 0.35 }, color: '#0284c7' },
+          { model: 0, index: i },
+          { stick: { radius: 0.16 }, sphere: { scale: 0.35 }, color: '#5947db' },
         )
         viewer?.render()
       })
       viewer.zoomTo()
       viewer.render()
 
-      canvas = viewer.getCanvas?.() ?? el.querySelector('canvas')
-      if (canvas) {
-        onWheel = (ev: WheelEvent) => {
-          ev.preventDefault()
-          ev.stopImmediatePropagation()
-          if (!viewer) return
-          const factor = ev.deltaY < 0 ? 1.12 : 0.89
-          viewer.zoom(factor)
-          viewer.render()
-        }
-        canvas.addEventListener('wheel', onWheel, { capture: true, passive: false })
-      }
+      const canvas = viewer.getCanvas?.() ?? el.querySelector('canvas')
+      canvas?.addEventListener('wheel', (ev) => {
+        ev.preventDefault()
+        ev.stopImmediatePropagation()
+        viewer.zoom(ev.deltaY < 0 ? 1.12 : 0.89)
+        viewer.render()
+      }, { capture: true, passive: false, signal: lifecycle.signal })
 
       requestAnimationFrame(() => {
-        if (cancelled || !viewer) return
+        if (lifecycle.signal.aborted) return
         viewer.resize()
         viewer.zoomTo()
         viewer.render()
+        onReady?.(viewer)
       })
     })()
 
     return () => {
-      cancelled = true
+      lifecycle.abort()
+      onReady?.(null)
+      viewerRef.current?.clear?.()
       viewerRef.current = null
-      if (canvas && onWheel) canvas.removeEventListener('wheel', onWheel, true)
-      try {
-        viewer?.clear?.()
-      } catch {
-        void 0
-      }
-      if (hostRef.current) hostRef.current.innerHTML = ''
+      el.innerHTML = ''
     }
-  }, [xyz, viewerId])
+
+  }, [xyz, overlayXyz, viewerId, onReady])
 
   function resetView() {
     const viewer = viewerRef.current
     if (!viewer) return
     setSelected(null)
-    viewer.setStyle({}, DEFAULT_STYLE)
+    viewer.setStyle({ model: 0 }, DEFAULT_STYLE)
     viewer.zoomTo()
     viewer.render()
   }
 
   return (
-    <div className="flex min-w-0 flex-col gap-2">
-      <div className="flex items-center justify-between gap-2">
+    <div className="viewer-card">
+      <div className="viewer-heading">
         <p className="text-sm font-medium">{title}</p>
         <button
           type="button"
           onClick={resetView}
-          className="rounded-md border border-line bg-white px-2 py-0.5 text-xs font-medium text-muted hover:border-accent hover:text-accent"
+          className="action action-small"
         >
-          сброс
+          Сбросить вид
         </button>
       </div>
-      <div className="relative h-72 w-full overflow-hidden rounded-xl border border-line bg-panel">
+      <div className="viewer-viewport">
         <div ref={hostRef} className="absolute inset-0 h-full w-full" />
       </div>
-      <p className="min-h-5 text-sm text-muted">
+      <p className="viewer-caption">
         {selected ? (
           <>
             Атом <span className="font-medium text-ink">{selected.elem}</span> · номер в файле{' '}
@@ -161,4 +159,58 @@ export function MoleculeViewer({ title, xyz }: Props) {
       </p>
     </div>
   )
+}
+
+function ViewerPair({ reactant, product, independent }: {
+  reactant: string
+  product: string
+  independent: boolean
+}) {
+  const pair = useRef<[ViewerApi | null, ViewerApi | null]>([null, null])
+  const separate = useRef(independent)
+  const relaying = useRef(false)
+
+  const relayView = useCallback((index: 0 | 1, view: number[]) => {
+    const other = pair.current[index === 0 ? 1 : 0]
+    if (separate.current || relaying.current || !other) return
+    relaying.current = true
+    try {
+      other.setView(view, true)
+    } finally {
+      relaying.current = false
+    }
+  }, [])
+
+  useLayoutEffect(() => {
+    separate.current = independent
+    const [left] = pair.current
+    if (!independent && left) relayView(0, left.getView())
+  }, [independent, relayView])
+
+  const ready = useCallback((index: 0 | 1, viewer: ViewerApi | null) => {
+    pair.current[index]?.setViewChangeCallback(null)
+    pair.current[index] = viewer
+    viewer?.setViewChangeCallback((view) => relayView(index, view))
+    const [left, right] = pair.current
+    if (left && right) relayView(0, left.getView())
+  }, [relayView])
+  const leftReady = useCallback((viewer: ViewerApi | null) => ready(0, viewer), [ready])
+  const rightReady = useCallback((viewer: ViewerApi | null) => ready(1, viewer), [ready])
+  return (
+    <div className="viewer-grid">
+      <MoleculeViewer title="Реагент" xyz={reactant} onReady={leftReady} />
+      <MoleculeViewer title="Продукт" xyz={product} onReady={rightReady} />
+    </div>
+  )
+}
+
+export function MoleculePair({ reactant, product, overlay, independent }: {
+  reactant: string
+  product: string
+  overlay: boolean
+  independent: boolean
+}) {
+  return overlay
+    ? <MoleculeViewer title="Реагент и продукт (фиолетовый)" xyz={reactant} overlayXyz={product} />
+    : <ViewerPair reactant={reactant} product={product} independent={independent} />
 }
